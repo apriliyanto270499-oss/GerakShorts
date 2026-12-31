@@ -23,6 +23,7 @@ import com.gerakshorts.studio.engine.ImportedAudio
 import com.gerakshorts.studio.engine.VideoExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,6 +71,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val bitmapCache = mutableStateMapOf<String, Bitmap>()
 
     private var exportJob: Job? = null
+    private var saveJob: Job? = null
+    private var hasUnsavedChanges = false
     private var previewTts: TextToSpeech? = null
     private var previewPlayer: MediaPlayer? = null
     private var ttsReady = false
@@ -237,10 +240,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateProject(transform: (VideoProject) -> VideoProject) {
+    fun updateProject(
+        saveImmediately: Boolean = true,
+        transform: (VideoProject) -> VideoProject
+    ) {
         val cur = _currentProject.value ?: return
-        val next = repo.saveProject(transform(cur))
-        _currentProject.value = next
+        val updated = transform(cur).copy(updatedAt = System.currentTimeMillis())
+        _currentProject.value = updated
+
+        if (saveImmediately) {
+            saveJob?.cancel()
+            hasUnsavedChanges = false
+            val saved = repo.saveProject(updated)
+            _currentProject.value = saved
+            refreshProjects()
+        } else {
+            hasUnsavedChanges = true
+            saveJob?.cancel()
+            saveJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(350L)
+                val latest = _currentProject.value ?: return@launch
+                repo.saveProject(latest)
+                hasUnsavedChanges = false
+                withContext(Dispatchers.Main) {
+                    refreshProjects()
+                }
+            }
+        }
+    }
+
+    fun flushPendingSave() {
+        if (!hasUnsavedChanges) return
+        saveJob?.cancel()
+        val latest = _currentProject.value ?: return
+        repo.saveProject(latest)
+        hasUnsavedChanges = false
         refreshProjects()
     }
 
@@ -364,6 +398,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startExport(resolution: ExportResolution, includeAudio: Boolean) {
+        flushPendingSave()
         val project = _currentProject.value ?: return
         stopPreviewSpeech()
         exportJob?.cancel()
@@ -429,6 +464,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        flushPendingSave()
+        saveJob?.cancel()
         exportJob?.cancel()
         stopPreviewSpeech()
         runCatching {

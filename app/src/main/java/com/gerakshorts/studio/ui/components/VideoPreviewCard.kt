@@ -20,6 +20,8 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.gerakshorts.studio.data.VideoProject
 import com.gerakshorts.studio.engine.SceneRenderer
@@ -46,11 +49,14 @@ fun VideoPreviewCard(
     project: VideoProject,
     currentTimeMs: Long,
     isPlaying: Boolean,
+    isMuted: Boolean,
     showSafeZone: Boolean,
+    previewHeight: Dp,
     bitmapCache: Map<String, Bitmap>,
     onTogglePlay: () -> Unit,
     onRestart: () -> Unit,
     onSeek: (Long) -> Unit,
+    onToggleMute: () -> Unit,
     onToggleSafeZone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -60,14 +66,14 @@ fun VideoPreviewCard(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // 9:16 vertical stage
+        // 9:16 vertical stage (responsive height)
         Box(
             modifier = Modifier
-                .height(320.dp)
+                .height(previewHeight)
                 .aspectRatio(9f / 16f)
-                .clip(RoundedCornerShape(18.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF070A12))
-                .border(1.5.dp, StudioBorder, RoundedCornerShape(18.dp))
+                .border(1.5.dp, StudioBorder, RoundedCornerShape(16.dp))
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawIntoCanvas { canvas ->
@@ -88,22 +94,22 @@ fun VideoPreviewCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp)
+                .padding(top = 6.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(StudioSurface)
                 .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
-                .padding(horizontal = 8.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
-            IconButton(onClick = onTogglePlay, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onTogglePlay, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isPlaying) "Jeda" else "Putar",
                     tint = StudioCyan
                 )
             }
-            IconButton(onClick = onRestart, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = onRestart, modifier = Modifier.size(34.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Replay,
                     contentDescription = "Ulangi",
@@ -122,9 +128,16 @@ fun VideoPreviewCard(
             Text(
                 text = "${formatSec(currentTimeMs)}/${formatSec(totalMs)}",
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 4.dp)
+                modifier = Modifier.padding(horizontal = 2.dp)
             )
-            IconButton(onClick = onToggleSafeZone, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = onToggleMute, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                    contentDescription = if (isMuted) "Nyalakan suara" else "Bisukan",
+                    tint = if (isMuted) StudioTextSecondary else StudioCyan
+                )
+            }
+            IconButton(onClick = onToggleSafeZone, modifier = Modifier.size(34.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.AspectRatio,
                     contentDescription = "Area aman",

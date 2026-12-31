@@ -1,8 +1,10 @@
 package com.gerakshorts.studio.ui.screens
 
 import android.graphics.Bitmap
+import android.media.MediaPlayer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,14 +15,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -53,9 +59,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,6 +76,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gerakshorts.studio.data.SceneItem
@@ -85,6 +96,7 @@ import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -92,9 +104,10 @@ fun EditorScreen(
     project: VideoProject,
     bitmapCache: Map<String, Bitmap>,
     isFetchingImage: Boolean,
+    isPausedExternally: Boolean,
     onBack: () -> Unit,
     onOpenExport: () -> Unit,
-    onUpdateProject: ((VideoProject) -> VideoProject) -> Unit,
+    onUpdateProject: (saveImmediately: Boolean, transform: (VideoProject) -> VideoProject) -> Unit,
     onUpdateScene: (SceneItem) -> Unit,
     onAddScene: (SceneItem) -> Unit,
     onDuplicateScene: (SceneItem) -> Unit,
@@ -112,9 +125,13 @@ fun EditorScreen(
 ) {
     var currentTimeMs by remember(project.id) { mutableLongStateOf(0L) }
     var isPlaying by remember(project.id) { mutableStateOf(true) }
+    var isMuted by remember { mutableStateOf(false) }
     var showSafeZone by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
-    var editingScene by remember { mutableStateOf<SceneItem?>(null) }
+    var editingSceneId by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteSceneId by remember { mutableStateOf<String?>(null) }
+
+    val listState = rememberLazyListState()
 
     val bgmPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -123,11 +140,37 @@ fun EditorScreen(
     }
 
     val totalMs = project.totalDurationMs.coerceAtLeast(1000L)
+    val bounds = project.sceneBounds()
+    val activeSceneIndex = bounds.indexOfFirst { (_, start, end) ->
+        currentTimeMs in start until end
+    }.let { if (it == -1) bounds.lastIndex.coerceAtLeast(0) else it }
+    val activeBound = bounds.getOrNull(activeSceneIndex)
+    val activeScene = activeBound?.first
+    val activeSceneLocalMs = activeBound?.let { (currentTimeMs - it.second).coerceAtLeast(0L) } ?: 0L
 
-    LaunchedEffect(isPlaying, totalMs) {
-        if (!isPlaying) return@LaunchedEffect
+    val editingScene = editingSceneId?.let { id -> project.scenes.firstOrNull { it.id == id } }
+    val pendingDeleteScene = pendingDeleteSceneId?.let { id -> project.scenes.firstOrNull { it.id == id } }
+
+    // Automatically pause playback when a sheet/dialog is open or screen is paused externally
+    val effectivePlaying = isPlaying && !isPausedExternally && editingScene == null && pendingDeleteScene == null
+
+    // Responsive preview height (adapts to compact phones & IME keyboard)
+    val density = LocalDensity.current
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
+    val targetPreviewHeight = when {
+        isKeyboardOpen -> 136.dp
+        screenHeightDp < 700 -> 218.dp
+        screenHeightDp < 800 -> 252.dp
+        else -> 286.dp
+    }
+    val animatedPreviewHeight by animateDpAsState(targetValue = targetPreviewHeight, label = "previewHeight")
+
+    // Frame animation loop
+    LaunchedEffect(effectivePlaying, totalMs) {
+        if (!effectivePlaying) return@LaunchedEffect
         var lastNanos = 0L
-        while (isPlaying) {
+        while (effectivePlaying) {
             withFrameNanos { frameNanos ->
                 if (lastNanos != 0L) {
                     val deltaMs = ((frameNanos - lastNanos) / 1_000_000L).coerceIn(0L, 120L)
@@ -138,7 +181,134 @@ fun EditorScreen(
         }
     }
 
-    val bounds = project.sceneBounds()
+    // --- Synchronized Preview Audio (Scene MP3 + Looped BGM) ---
+    var scenePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var loadedSceneAudioPath by remember { mutableStateOf<String?>(null) }
+    var bgmPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var loadedBgmPath by remember { mutableStateOf<String?>(null) }
+
+    val activeAudioPath = activeScene?.audioPath
+
+    // Load/switch active scene audio MP3
+    LaunchedEffect(activeAudioPath) {
+        if (loadedSceneAudioPath == activeAudioPath) return@LaunchedEffect
+        runCatching {
+            scenePlayer?.stop()
+            scenePlayer?.release()
+        }
+        scenePlayer = null
+        loadedSceneAudioPath = activeAudioPath
+
+        if (!activeAudioPath.isNullOrBlank()) {
+            val mp = runCatching {
+                MediaPlayer().apply {
+                    setDataSource(activeAudioPath)
+                    prepare()
+                }
+            }.getOrNull()
+            scenePlayer = mp
+            if (mp != null) {
+                runCatching {
+                    val targetPos = activeSceneLocalMs.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))
+                    mp.seekTo(targetPos)
+                    if (effectivePlaying && !isMuted && targetPos < mp.duration - 50) {
+                        mp.start()
+                    }
+                }
+            }
+        }
+    }
+
+    // Sync scene audio play/pause & mute
+    LaunchedEffect(effectivePlaying, isMuted, scenePlayer) {
+        val mp = scenePlayer ?: return@LaunchedEffect
+        runCatching {
+            mp.setVolume(if (isMuted) 0f else 1f, if (isMuted) 0f else 1f)
+            if (effectivePlaying && !isMuted) {
+                val targetPos = activeSceneLocalMs.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))
+                if (abs(mp.currentPosition - targetPos) > 450) {
+                    mp.seekTo(targetPos)
+                }
+                if (!mp.isPlaying && targetPos < mp.duration - 80) mp.start()
+            } else if (mp.isPlaying) {
+                mp.pause()
+            }
+        }
+    }
+
+    // Load/switch looped BGM
+    LaunchedEffect(project.bgmPath) {
+        if (loadedBgmPath == project.bgmPath) return@LaunchedEffect
+        runCatching {
+            bgmPlayer?.stop()
+            bgmPlayer?.release()
+        }
+        bgmPlayer = null
+        loadedBgmPath = project.bgmPath
+
+        val path = project.bgmPath
+        if (!path.isNullOrBlank()) {
+            val mp = runCatching {
+                MediaPlayer().apply {
+                    setDataSource(path)
+                    isLooping = true
+                    prepare()
+                }
+            }.getOrNull()
+            bgmPlayer = mp
+            if (mp != null && effectivePlaying && !isMuted) {
+                runCatching { mp.start() }
+            }
+        }
+    }
+
+    // Sync BGM play/pause, mute & voice ducking volume
+    LaunchedEffect(effectivePlaying, isMuted, project.bgmVolume, activeAudioPath, bgmPlayer) {
+        val mp = bgmPlayer ?: return@LaunchedEffect
+        runCatching {
+            val ducked = if (!activeAudioPath.isNullOrBlank()) 0.65f else 1f
+            val vol = if (isMuted) 0f else (project.bgmVolume.coerceIn(0f, 1f) * ducked)
+            mp.setVolume(vol, vol)
+            if (effectivePlaying && !isMuted) {
+                if (!mp.isPlaying) mp.start()
+            } else if (mp.isPlaying) {
+                mp.pause()
+            }
+        }
+    }
+
+    // Release preview players when leaving EditorScreen
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                scenePlayer?.stop()
+                scenePlayer?.release()
+            }
+            scenePlayer = null
+            runCatching {
+                bgmPlayer?.stop()
+                bgmPlayer?.release()
+            }
+            bgmPlayer = null
+        }
+    }
+
+    val seekTo: (Long) -> Unit = { targetMs ->
+        val clamped = targetMs.coerceIn(0L, totalMs)
+        currentTimeMs = clamped
+        val targetBound = bounds.firstOrNull { clamped in it.second until it.third } ?: bounds.lastOrNull()
+        val local = targetBound?.let { (clamped - it.second).coerceAtLeast(0L) } ?: 0L
+        scenePlayer?.let { mp ->
+            if (targetBound?.first?.audioPath == loadedSceneAudioPath) {
+                runCatching { mp.seekTo(local.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))) }
+            }
+        }
+        bgmPlayer?.let { mp ->
+            runCatching {
+                if (mp.duration > 0) mp.seekTo((clamped % mp.duration).toInt())
+            }
+        }
+    }
 
     Scaffold(
         containerColor = StudioBg,
@@ -167,12 +337,12 @@ fun EditorScreen(
                     Button(
                         onClick = onOpenExport,
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.padding(end = 8.dp)
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Ekspor MP4")
+                        Spacer(Modifier.width(4.dp))
+                        Text("Ekspor")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = StudioBg)
@@ -184,25 +354,28 @@ fun EditorScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Live 9:16 Canvas preview
+            // Live 9:16 Canvas preview (responsive height + mute toggle)
             VideoPreviewCard(
                 project = project,
                 currentTimeMs = currentTimeMs,
-                isPlaying = isPlaying,
+                isPlaying = effectivePlaying,
+                isMuted = isMuted,
                 showSafeZone = showSafeZone,
+                previewHeight = animatedPreviewHeight,
                 bitmapCache = bitmapCache,
                 onTogglePlay = { isPlaying = !isPlaying },
-                onRestart = { currentTimeMs = 0L },
-                onSeek = { ms -> currentTimeMs = ms.coerceIn(0L, totalMs) },
+                onRestart = { seekTo(0L) },
+                onSeek = seekTo,
+                onToggleMute = { isMuted = !isMuted },
                 onToggleSafeZone = { showSafeZone = !showSafeZone },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
 
-            // Tabs: Adegan / Gaya & Suara
+            // Tabs: Timeline Adegan / Subtitle & Suara
             TabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = StudioBg,
-                modifier = Modifier.padding(top = 6.dp)
+                modifier = Modifier.padding(top = 4.dp)
             ) {
                 Tab(
                     selected = selectedTab == 0,
@@ -218,15 +391,17 @@ fun EditorScreen(
 
             if (selectedTab == 0) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     itemsIndexed(project.scenes, key = { _, s -> s.id }) { index, scene ->
                         val startMs = bounds.getOrNull(index)?.second ?: 0L
                         val endMs = bounds.getOrNull(index)?.third ?: 0L
-                        val isActive = currentTimeMs in startMs until endMs
+                        val isActive = index == activeSceneIndex
                         val accent = Color(scene.palette.primaryHex)
+                        val hasAudio = !scene.audioPath.isNullOrBlank()
 
                         Column(
                             modifier = Modifier
@@ -239,8 +414,8 @@ fun EditorScreen(
                                     shape = RoundedCornerShape(16.dp)
                                 )
                                 .clickable {
-                                    currentTimeMs = startMs
-                                    editingScene = scene
+                                    seekTo(startMs)
+                                    editingSceneId = scene.id
                                 }
                                 .padding(12.dp)
                         ) {
@@ -271,15 +446,27 @@ fun EditorScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    Text(
-                                        "${scene.mode.label} • ${formatSec(scene.durationMs)} • ${scene.transition.label}" +
-                                            if (!scene.audioPath.isNullOrBlank()) " • MP3" else "",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (!scene.audioPath.isNullOrBlank()) StudioGreen else StudioTextSecondary
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "${formatSec(startMs)}–${formatSec(endMs)} • ${scene.transition.label}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = StudioTextSecondary
+                                        )
+                                        if (hasAudio) {
+                                            Text(
+                                                "MP3",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = StudioGreen
+                                            )
+                                        }
+                                    }
                                 }
                                 IconButton(
-                                    onClick = { editingScene = scene },
+                                    onClick = { editingSceneId = scene.id },
                                     modifier = Modifier.size(32.dp)
                                 ) {
                                     Icon(
@@ -304,38 +491,73 @@ fun EditorScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.End
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                IconButton(
-                                    onClick = { onMoveScene(scene.id, -1) },
-                                    enabled = index > 0,
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "Naikkan", modifier = Modifier.size(17.dp))
+                                // Quick audio actions directly on card
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (hasAudio) {
+                                        IconButton(
+                                            onClick = {
+                                                isPlaying = false
+                                                scene.audioPath?.let(onPreviewAudio)
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.PlayArrow,
+                                                contentDescription = "Putar audio adegan",
+                                                tint = StudioGreen,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { onOpenSpeechmaBrowser(scene) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Language,
+                                            contentDescription = "Ambil suara di Speechma",
+                                            tint = StudioCyan,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
                                 }
-                                IconButton(
-                                    onClick = { onMoveScene(scene.id, 1) },
-                                    enabled = index < project.scenes.lastIndex,
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "Turunkan", modifier = Modifier.size(17.dp))
-                                }
-                                IconButton(
-                                    onClick = { onDuplicateScene(scene) },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplikat", modifier = Modifier.size(17.dp))
-                                }
-                                IconButton(
-                                    onClick = { onDeleteScene(scene.id) },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Delete,
-                                        contentDescription = "Hapus",
-                                        tint = StudioRed,
-                                        modifier = Modifier.size(17.dp)
-                                    )
+                                // Reorder / duplicate / delete
+                                Row {
+                                    IconButton(
+                                        onClick = { onMoveScene(scene.id, -1) },
+                                        enabled = index > 0,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Naikkan", modifier = Modifier.size(17.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { onMoveScene(scene.id, 1) },
+                                        enabled = index < project.scenes.lastIndex,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Turunkan", modifier = Modifier.size(17.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { onDuplicateScene(scene) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplikat", modifier = Modifier.size(17.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { pendingDeleteSceneId = scene.id },
+                                        enabled = project.scenes.size > 1,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Delete,
+                                            contentDescription = "Hapus",
+                                            tint = if (project.scenes.size > 1) StudioRed else StudioTextSecondary.copy(alpha = 0.4f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -388,13 +610,15 @@ fun EditorScreen(
                 // Subtitle, Watermark & Voiceover settings tab
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     item {
                         OutlinedTextField(
                             value = project.title,
-                            onValueChange = { txt -> onUpdateProject { it.copy(title = txt.take(60)) } },
+                            onValueChange = { txt ->
+                                onUpdateProject(false) { it.copy(title = txt.take(60)) }
+                            },
                             label = { Text("Judul Proyek / Nama File") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -410,7 +634,7 @@ fun EditorScreen(
                                 SubtitleStyle.entries.forEach { st ->
                                     FilterChip(
                                         selected = project.subtitleStyle == st,
-                                        onClick = { onUpdateProject { it.copy(subtitleStyle = st) } },
+                                        onClick = { onUpdateProject(true) { it.copy(subtitleStyle = st) } },
                                         label = { Text(st.label) }
                                     )
                                 }
@@ -424,7 +648,7 @@ fun EditorScreen(
                                 SubtitlePosition.entries.forEach { pos ->
                                     FilterChip(
                                         selected = project.subtitlePosition == pos,
-                                        onClick = { onUpdateProject { it.copy(subtitlePosition = pos) } },
+                                        onClick = { onUpdateProject(true) { it.copy(subtitlePosition = pos) } },
                                         label = { Text(pos.label) }
                                     )
                                 }
@@ -439,7 +663,9 @@ fun EditorScreen(
                             )
                             Slider(
                                 value = project.subtitleScale,
-                                onValueChange = { v -> onUpdateProject { it.copy(subtitleScale = v) } },
+                                onValueChange = { v ->
+                                    onUpdateProject(false) { it.copy(subtitleScale = v) }
+                                },
                                 valueRange = 0.8f..1.3f
                             )
                         }
@@ -472,7 +698,10 @@ fun EditorScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     IconButton(
-                                        onClick = { project.bgmPath?.let(onPreviewAudio) },
+                                        onClick = {
+                                            isPlaying = false
+                                            project.bgmPath?.let(onPreviewAudio)
+                                        },
                                         modifier = Modifier.size(34.dp)
                                     ) {
                                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Putar BGM", tint = StudioGreen)
@@ -486,7 +715,9 @@ fun EditorScreen(
                                 }
                                 Slider(
                                     value = project.bgmVolume,
-                                    onValueChange = { v -> onUpdateProject { it.copy(bgmVolume = v) } },
+                                    onValueChange = { v ->
+                                        onUpdateProject(false) { it.copy(bgmVolume = v) }
+                                    },
                                     valueRange = 0.05f..0.8f
                                 )
                             } else {
@@ -509,16 +740,16 @@ fun EditorScreen(
                                     Text("Pilih BGM", maxLines = 1)
                                 }
                                 OutlinedButton(
-                                    onClick = {
-                                        val firstScene = project.scenes.firstOrNull()
-                                        onOpenSpeechmaBrowser(firstScene)
-                                    },
+                                    onClick = { onOpenSpeechmaBrowser(activeScene) },
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(12.dp)
                                 ) {
                                     Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Speechma", maxLines = 1)
+                                    Text(
+                                        text = if (activeScene != null) "Speechma #${activeSceneIndex + 1}" else "Speechma",
+                                        maxLines = 1
+                                    )
                                 }
                             }
                         }
@@ -538,19 +769,21 @@ fun EditorScreen(
                             }
                             Switch(
                                 checked = project.includeVoiceover,
-                                onCheckedChange = { v -> onUpdateProject { it.copy(includeVoiceover = v) } }
+                                onCheckedChange = { v -> onUpdateProject(true) { it.copy(includeVoiceover = v) } }
                             )
                         }
                     }
                     item {
                         Column {
                             Text(
-                                "Kecepatan Suara: ${String.format("%.2fx", project.speechRate)}",
+                                "Kecepatan Suara TTS: ${String.format("%.2fx", project.speechRate)}",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Slider(
                                 value = project.speechRate,
-                                onValueChange = { v -> onUpdateProject { it.copy(speechRate = v) } },
+                                onValueChange = { v ->
+                                    onUpdateProject(false) { it.copy(speechRate = v) }
+                                },
                                 valueRange = 0.8f..1.4f
                             )
                         }
@@ -570,7 +803,7 @@ fun EditorScreen(
                             }
                             Switch(
                                 checked = project.showWatermark,
-                                onCheckedChange = { v -> onUpdateProject { it.copy(showWatermark = v) } }
+                                onCheckedChange = { v -> onUpdateProject(true) { it.copy(showWatermark = v) } }
                             )
                         }
                     }
@@ -578,7 +811,9 @@ fun EditorScreen(
                         item {
                             OutlinedTextField(
                                 value = project.watermarkText,
-                                onValueChange = { txt -> onUpdateProject { it.copy(watermarkText = txt.take(30)) } },
+                                onValueChange = { txt ->
+                                    onUpdateProject(false) { it.copy(watermarkText = txt.take(30)) }
+                                },
                                 label = { Text("Teks Watermark (mis. @namakamu)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -591,11 +826,40 @@ fun EditorScreen(
         }
     }
 
+    // Delete confirmation dialog
+    pendingDeleteScene?.let { sc ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSceneId = null },
+            title = { Text("Hapus Adegan?") },
+            text = {
+                Text(
+                    "Adegan \"${sc.headline}\" akan dihapus dari timeline.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteScene(sc.id)
+                        pendingDeleteSceneId = null
+                    }
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSceneId = null }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
     editingScene?.let { target ->
         SceneEditorSheet(
             scene = target,
             isFetchingImage = isFetchingImage,
-            onDismiss = { editingScene = null },
+            onDismiss = { editingSceneId = null },
             onSave = { updated -> onUpdateScene(updated) },
             onPickGalleryImage = onPickGalleryImage,
             onGenerateFreeImage = onGenerateFreeImage,

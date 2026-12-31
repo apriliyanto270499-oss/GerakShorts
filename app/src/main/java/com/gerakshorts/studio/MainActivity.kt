@@ -11,6 +11,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -18,6 +19,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gerakshorts.studio.ui.StudioViewModel
 import com.gerakshorts.studio.ui.components.AiGeneratorDialog
@@ -59,8 +63,25 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
     var audioTargetSceneId by remember { mutableStateOf<String?>(null) }
     var showAiDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var isAppInForeground by remember { mutableStateOf(true) }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            isAppInForeground = when (event) {
+                Lifecycle.Event.ON_RESUME -> true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> false
+                else -> isAppInForeground
+            }
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                vm.flushPendingSave()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(toastMessage) {
         val msg = toastMessage ?: return@LaunchedEffect
@@ -114,15 +135,18 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             project = proj,
                             bitmapCache = vm.bitmapCache,
                             isFetchingImage = isFetchingImage,
+                            isPausedExternally = !isAppInForeground || showAiDialog || showExportDialog || screen != Screen.EDITOR,
                             onBack = {
+                                vm.flushPendingSave()
                                 vm.stopPreviewSpeech()
                                 screen = Screen.HOME
                             },
                             onOpenExport = {
+                                vm.flushPendingSave()
                                 vm.resetExportState()
                                 showExportDialog = true
                             },
-                            onUpdateProject = { vm.updateProject(it) },
+                            onUpdateProject = { saveImmediately, transform -> vm.updateProject(saveImmediately, transform) },
                             onUpdateScene = { vm.updateScene(it) },
                             onAddScene = { vm.addScene(it) },
                             onDuplicateScene = { vm.duplicateScene(it) },
@@ -133,6 +157,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             onPickSceneAudio = { s, uri, cb -> vm.importAudioForScene(s, uri, true, cb) },
                             onOpenSpeechmaBrowser = { sc ->
                                 audioTargetSceneId = sc?.id
+                                vm.flushPendingSave()
                                 vm.stopPreviewSpeech()
                                 screen = Screen.AUDIO_BROWSER
                             },
