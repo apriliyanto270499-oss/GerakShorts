@@ -121,6 +121,8 @@ fun EditorScreen(
     onPickBgmUri: (android.net.Uri) -> Unit,
     onRemoveBgm: () -> Unit,
     onPreviewAudio: (String) -> Unit,
+    onPreviewNarration: (String, Float) -> Unit,
+    onStopSpeech: () -> Unit,
     onTestVoice: (String, Float) -> Unit
 ) {
     var currentTimeMs by remember(project.id) { mutableLongStateOf(0L) }
@@ -181,13 +183,14 @@ fun EditorScreen(
         }
     }
 
-    // --- Synchronized Preview Audio (Scene MP3 + Looped BGM) ---
+    // --- Synchronized Preview Audio (Scene MP3 + Looped BGM + TTS fallback) ---
     var scenePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var loadedSceneAudioPath by remember { mutableStateOf<String?>(null) }
     var bgmPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var loadedBgmPath by remember { mutableStateOf<String?>(null) }
 
     val activeAudioPath = activeScene?.audioPath
+    val activeNarration = activeScene?.narration.orEmpty()
 
     // Load/switch active scene audio MP3
     LaunchedEffect(activeAudioPath) {
@@ -263,10 +266,11 @@ fun EditorScreen(
     }
 
     // Sync BGM play/pause, mute & voice ducking volume
-    LaunchedEffect(effectivePlaying, isMuted, project.bgmVolume, activeAudioPath, bgmPlayer) {
+    val hasNarrationVoice = !activeAudioPath.isNullOrBlank() || (project.includeVoiceover && activeNarration.isNotBlank())
+    LaunchedEffect(effectivePlaying, isMuted, project.bgmVolume, hasNarrationVoice, bgmPlayer) {
         val mp = bgmPlayer ?: return@LaunchedEffect
         runCatching {
-            val ducked = if (!activeAudioPath.isNullOrBlank()) 0.65f else 1f
+            val ducked = if (hasNarrationVoice) 0.65f else 1f
             val vol = if (isMuted) 0f else (project.bgmVolume.coerceIn(0f, 1f) * ducked)
             mp.setVolume(vol, vol)
             if (effectivePlaying && !isMuted) {
@@ -277,9 +281,24 @@ fun EditorScreen(
         }
     }
 
+    // Fallback TTS preview when a scene has no custom MP3 audio
+    LaunchedEffect(effectivePlaying, isMuted, project.includeVoiceover, activeSceneIndex, activeAudioPath, activeNarration, project.speechRate) {
+        val shouldSpeak = effectivePlaying &&
+            !isMuted &&
+            project.includeVoiceover &&
+            activeAudioPath.isNullOrBlank() &&
+            activeNarration.isNotBlank()
+        if (shouldSpeak) {
+            onPreviewNarration(activeNarration, project.speechRate)
+        } else {
+            onStopSpeech()
+        }
+    }
+
     // Release preview players when leaving EditorScreen
     DisposableEffect(Unit) {
         onDispose {
+            onStopSpeech()
             runCatching {
                 scenePlayer?.stop()
                 scenePlayer?.release()
@@ -298,6 +317,8 @@ fun EditorScreen(
         currentTimeMs = clamped
         val targetBound = bounds.firstOrNull { clamped in it.second until it.third } ?: bounds.lastOrNull()
         val local = targetBound?.let { (clamped - it.second).coerceAtLeast(0L) } ?: 0L
+        // TTS has no seek support; scene-change is handled by LaunchedEffect.
+        // Avoid restarting TTS on every slider tick.
         scenePlayer?.let { mp ->
             if (targetBound?.first?.audioPath == loadedSceneAudioPath) {
                 runCatching { mp.seekTo(local.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))) }

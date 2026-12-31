@@ -1,5 +1,9 @@
 package com.gerakshorts.studio.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,20 +12,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -33,11 +46,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gerakshorts.studio.data.AiProvider
 import com.gerakshorts.studio.data.AppSettings
 import com.gerakshorts.studio.ui.theme.StudioBg
+import com.gerakshorts.studio.ui.theme.StudioBorder
+import com.gerakshorts.studio.ui.theme.StudioCyan
+import com.gerakshorts.studio.ui.theme.StudioGreen
+import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -48,6 +70,16 @@ fun SettingsScreen(
     onSave: (AppSettings) -> Unit
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+    var showGroqKey by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    fun openUrl(url: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
+    }
 
     Scaffold(
         containerColor = StudioBg,
@@ -72,7 +104,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                "Aplikasi ini bisa dipakai 100% gratis tanpa API key. Jika ingin fitur pembuatan skrip otomatis dengan AI, kamu bisa mengisi API key gratis dari Google AI Studio (Gemini) atau Groq di bawah ini. Key disimpan lokal hanya di HP kamu.",
+                "Aplikasi ini bisa dipakai 100% gratis tanpa API key. Jika ingin fitur pembuatan skrip otomatis dengan AI, ambil key gratis lalu tempel di sini. Key disimpan lokal hanya di HP kamu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
@@ -83,41 +115,57 @@ fun SettingsScreen(
                     FilterChip(
                         selected = draft.aiProvider == provider,
                         onClick = { draft = draft.copy(aiProvider = provider) },
-                        label = { Text(provider.name) }
+                        label = { Text(provider.label) }
                     )
                 }
             }
 
-            OutlinedTextField(
-                value = draft.geminiApiKey,
-                onValueChange = { draft = draft.copy(geminiApiKey = it) },
-                label = { Text("Gemini API Key (Opsional)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = draft.geminiModel,
-                onValueChange = { draft = draft.copy(geminiModel = it) },
-                label = { Text("Model Gemini") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+            ApiKeySection(
+                title = "Gemini (Google AI Studio)",
+                isActive = draft.aiProvider == AiProvider.GEMINI,
+                hasKey = draft.geminiApiKey.isNotBlank(),
+                keyValue = draft.geminiApiKey,
+                onKeyChange = { draft = draft.copy(geminiApiKey = it) },
+                keyLabel = "Gemini API Key",
+                keyPlaceholder = "Tempel key Gemini (AIza...)",
+                keyVisible = showGeminiKey,
+                onToggleVisible = { showGeminiKey = !showGeminiKey },
+                onPaste = {
+                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        draft = draft.copy(geminiApiKey = it)
+                    }
+                },
+                helpText = "Gratis. Login akun Google → klik \"Create API key\" → salin key.",
+                getKeyLabel = "Dapatkan Key Gemini",
+                onGetKey = { openUrl("https://aistudio.google.com/app/apikey") },
+                modelValue = draft.geminiModel,
+                onModelChange = { draft = draft.copy(geminiModel = it) },
+                modelLabel = "Model Gemini",
+                modelHint = "Contoh: gemini-2.5-flash"
             )
 
-            OutlinedTextField(
-                value = draft.groqApiKey,
-                onValueChange = { draft = draft.copy(groqApiKey = it) },
-                label = { Text("Groq API Key (Opsional)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = draft.groqModel,
-                onValueChange = { draft = draft.copy(groqModel = it) },
-                label = { Text("Model Groq") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+            ApiKeySection(
+                title = "Groq (Groq Console)",
+                isActive = draft.aiProvider == AiProvider.GROQ,
+                hasKey = draft.groqApiKey.isNotBlank(),
+                keyValue = draft.groqApiKey,
+                onKeyChange = { draft = draft.copy(groqApiKey = it) },
+                keyLabel = "Groq API Key",
+                keyPlaceholder = "Tempel key Groq (gsk_...)",
+                keyVisible = showGroqKey,
+                onToggleVisible = { showGroqKey = !showGroqKey },
+                onPaste = {
+                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        draft = draft.copy(groqApiKey = it)
+                    }
+                },
+                helpText = "Gratis & cepat. Buat akun → API Keys → Create API Key → salin.",
+                getKeyLabel = "Dapatkan Key Groq",
+                onGetKey = { openUrl("https://console.groq.com/keys") },
+                modelValue = draft.groqModel,
+                onModelChange = { draft = draft.copy(groqModel = it) },
+                modelLabel = "Model Groq",
+                modelHint = "Contoh: llama-3.3-70b-versatile"
             )
 
             Column {
@@ -153,7 +201,14 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    onSave(draft)
+                    onSave(
+                        draft.copy(
+                            geminiApiKey = draft.geminiApiKey.trim(),
+                            groqApiKey = draft.groqApiKey.trim(),
+                            geminiModel = draft.geminiModel.trim().ifBlank { AiProvider.GEMINI.defaultModel },
+                            groqModel = draft.groqModel.trim().ifBlank { AiProvider.GROQ.defaultModel }
+                        )
+                    )
                     onBack()
                 },
                 shape = RoundedCornerShape(14.dp),
@@ -164,5 +219,118 @@ fun SettingsScreen(
                 Text("Simpan Pengaturan")
             }
         }
+    }
+}
+
+@Composable
+private fun ApiKeySection(
+    title: String,
+    isActive: Boolean,
+    hasKey: Boolean,
+    keyValue: String,
+    onKeyChange: (String) -> Unit,
+    keyLabel: String,
+    keyPlaceholder: String,
+    keyVisible: Boolean,
+    onToggleVisible: () -> Unit,
+    onPaste: () -> Unit,
+    helpText: String,
+    getKeyLabel: String,
+    onGetKey: () -> Unit,
+    modelValue: String,
+    onModelChange: (String) -> Unit,
+    modelLabel: String,
+    modelHint: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(StudioSurface)
+            .border(1.dp, if (isActive) StudioCyan.copy(alpha = 0.7f) else StudioBorder, RoundedCornerShape(16.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Key, contentDescription = null, tint = StudioCyan, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(title, style = MaterialTheme.typography.titleMedium)
+            }
+            val statusLabel = when {
+                isActive && hasKey -> "Aktif"
+                isActive -> "Aktif (belum ada key)"
+                hasKey -> "Tersimpan"
+                else -> "Opsional"
+            }
+            val statusColor = when {
+                hasKey && isActive -> StudioGreen
+                isActive -> StudioCyan
+                else -> StudioTextSecondary
+            }
+            Surface(
+                color = statusColor.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusColor,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        Text(helpText, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+
+        OutlinedButton(
+            onClick = onGetKey,
+            shape = RoundedCornerShape(10.dp)
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(getKeyLabel)
+        }
+
+        OutlinedTextField(
+            value = keyValue,
+            onValueChange = onKeyChange,
+            label = { Text(keyLabel) },
+            placeholder = { Text(keyPlaceholder) },
+            visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            singleLine = true,
+            trailingIcon = {
+                Row {
+                    IconButton(onClick = onPaste) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel key")
+                    }
+                    IconButton(onClick = onToggleVisible) {
+                        Icon(
+                            if (keyVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (keyVisible) "Sembunyikan key" else "Tampilkan key"
+                        )
+                    }
+                }
+            },
+            supportingText = {
+                Text(if (hasKey) "Key tersimpan lokal di perangkat ini." else "Kosongkan jika tidak dipakai.")
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        OutlinedTextField(
+            value = modelValue,
+            onValueChange = onModelChange,
+            label = { Text(modelLabel) },
+            placeholder = { Text(modelHint) },
+            singleLine = true,
+            supportingText = { Text("Bisa dibiarkan default.") },
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }

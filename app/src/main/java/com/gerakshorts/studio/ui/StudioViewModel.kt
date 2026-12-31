@@ -104,6 +104,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         previewTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "preview_${System.currentTimeMillis()}")
     }
 
+    /** Silent narration preview for timeline playback (no toast on missing TTS/text). */
+    fun speakNarrationPreview(text: String, rate: Float) {
+        if (!ttsReady || text.isBlank()) return
+        previewTts?.setSpeechRate(rate.coerceIn(0.75f, 1.5f))
+        previewTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "scene_${System.currentTimeMillis()}")
+    }
+
+    fun stopTtsPreview() {
+        runCatching { previewTts?.stop() }
+    }
+
     fun stopPreviewSpeech() {
         runCatching { previewTts?.stop() }
         runCatching {
