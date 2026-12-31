@@ -1,0 +1,340 @@
+package com.gerakshorts.studio.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import android.speech.tts.TextToSpeech
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.gerakshorts.studio.data.AiScriptGenerator
+import com.gerakshorts.studio.data.AppSettings
+import com.gerakshorts.studio.data.ExportResolution
+import com.gerakshorts.studio.data.FreeImageFetcher
+import com.gerakshorts.studio.data.ProjectRepository
+import com.gerakshorts.studio.data.SceneItem
+import com.gerakshorts.studio.data.StarterTemplates
+import com.gerakshorts.studio.data.VideoProject
+import com.gerakshorts.studio.engine.ExportProgress
+import com.gerakshorts.studio.engine.ExportResult
+import com.gerakshorts.studio.engine.VideoExporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.UUID
+
+sealed interface ExportUiState {
+    data object Idle : ExportUiState
+    data class Running(val progress: ExportProgress) : ExportUiState
+    data class Success(val result: ExportResult) : ExportUiState
+    data class Error(val message: String) : ExportUiState
+}
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repo = ProjectRepository(application)
+
+    private val _projects = MutableStateFlow<List<VideoProject>>(emptyList())
+    val projects: StateFlow<List<VideoProject>> = _projects.asStateFlow()
+
+    private val _currentProject = MutableStateFlow<VideoProject?>(null)
+    val currentProject: StateFlow<VideoProject?> = _currentProject.asStateFlow()
+
+    private val _settings = MutableStateFlow(repo.loadSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _isGeneratingAi = MutableStateFlow(false)
+    val isGeneratingAi: StateFlow<Boolean> = _isGeneratingAi.asStateFlow()
+
+    private val _aiError = MutableStateFlow<String?>(null)
+    val aiError: StateFlow<String?> = _aiError.asStateFlow()
+
+    private val _isFetchingImage = MutableStateFlow(false)
+    val isFetchingImage: StateFlow<Boolean> = _isFetchingImage.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val _exportState = MutableStateFlow<ExportUiState>(ExportUiState.Idle)
+    val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
+
+    // In-memory decoded bitmap cache for smooth 9:16 preview playback
+    val bitmapCache = mutableStateMapOf<String, Bitmap>()
+
+    private var exportJob: Job? = null
+    private var previewTts: TextToSpeech? = null
+    private var ttsReady = false
+
+    init {
+        refreshProjects()
+        initPreviewTts()
+    }
+
+    private fun initPreviewTts() {
+        previewTts = TextToSpeech(getApplication()) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val idLocale = Locale("id", "ID")
+                val res = previewTts?.setLanguage(idLocale)
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    previewTts?.setLanguage(Locale.getDefault())
+                }
+                ttsReady = true
+            }
+        }
+    }
+
+    fun speakPreview(text: String, rate: Float) {
+        if (!ttsReady || text.isBlank()) {
+            showMessage("TTS perangkat belum siap atau teks kosong.")
+            return
+        }
+        previewTts?.setSpeechRate(rate.coerceIn(0.75f, 1.5f))
+        previewTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "preview_${System.currentTimeMillis()}")
+    }
+
+    fun stopPreviewSpeech() {
+        runCatching { previewTts?.stop() }
+    }
+
+    fun refreshProjects() {
+        _projects.value = repo.listProjects()
+    }
+
+    fun openProject(project: VideoProject) {
+        _currentProject.value = project
+        preloadProjectBitmaps(project)
+    }
+
+    fun createNewProject(): VideoProject {
+        val created = repo.saveProject(StarterTemplates.emptyProject())
+        refreshProjects()
+        openProject(created)
+        return created
+    }
+
+    fun createFromTemplate(template: VideoProject): VideoProject {
+        val cloned = template.copy(
+            id = UUID.randomUUID().toString(),
+            speechRate = _settings.value.defaultSpeechRate,
+            scenes = template.scenes.map { it.copy(id = UUID.randomUUID().toString()) }
+        )
+        val saved = repo.saveProject(cloned)
+        refreshProjects()
+        openProject(saved)
+        return saved
+    }
+
+    fun deleteProject(projectId: String) {
+        repo.deleteProject(projectId)
+        refreshProjects()
+        if (_currentProject.value?.id == projectId) {
+            _currentProject.value = null
+        }
+    }
+
+    fun updateProject(transform: (VideoProject) -> VideoProject) {
+        val cur = _currentProject.value ?: return
+        val next = repo.saveProject(transform(cur))
+        _currentProject.value = next
+        refreshProjects()
+    }
+
+    fun updateScene(updated: SceneItem) {
+        updateProject { project ->
+            project.copy(scenes = project.scenes.map { if (it.id == updated.id) updated else it })
+        }
+        updated.imagePath?.let { ensureBitmapLoaded(it) }
+    }
+
+    fun addScene(scene: SceneItem = SceneItem()) {
+        updateProject { project ->
+            project.copy(scenes = project.scenes + scene)
+        }
+    }
+
+    fun duplicateScene(scene: SceneItem) {
+        updateProject { project ->
+            val idx = project.scenes.indexOfFirst { it.id == scene.id }
+            val copy = scene.copy(id = UUID.randomUUID().toString())
+            val list = project.scenes.toMutableList()
+            if (idx >= 0) list.add(idx + 1, copy) else list.add(copy)
+            project.copy(scenes = list)
+        }
+    }
+
+    fun deleteScene(sceneId: String) {
+        updateProject { project ->
+            if (project.scenes.size <= 1) {
+                showMessage("Minimal harus ada 1 adegan.")
+                project
+            } else {
+                project.copy(scenes = project.scenes.filterNot { it.id == sceneId })
+            }
+        }
+    }
+
+    fun moveScene(sceneId: String, direction: Int) {
+        updateProject { project ->
+            val list = project.scenes.toMutableList()
+            val idx = list.indexOfFirst { it.id == sceneId }
+            val target = idx + direction
+            if (idx in list.indices && target in list.indices) {
+                val item = list.removeAt(idx)
+                list.add(target, item)
+                project.copy(scenes = list)
+            } else project
+        }
+    }
+
+    fun importImageForScene(scene: SceneItem, uri: Uri, onResult: (SceneItem) -> Unit) {
+        viewModelScope.launch {
+            _isFetchingImage.value = true
+            val res = FreeImageFetcher.importFromGallery(getApplication(), uri)
+            _isFetchingImage.value = false
+            res.onSuccess { path ->
+                ensureBitmapLoaded(path)
+                val updated = scene.copy(imagePath = path)
+                updateScene(updated)
+                onResult(updated)
+                showMessage("Gambar berhasil dipasang ke adegan!")
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal memuat gambar.")
+            }
+        }
+    }
+
+    fun fetchFreeAiImageForScene(scene: SceneItem, prompt: String, onResult: (SceneItem) -> Unit) {
+        viewModelScope.launch {
+            _isFetchingImage.value = true
+            val res = FreeImageFetcher.fetchFreeAiImage(getApplication(), prompt)
+            _isFetchingImage.value = false
+            res.onSuccess { path ->
+                ensureBitmapLoaded(path)
+                val updated = scene.copy(imagePath = path, visualPrompt = prompt)
+                updateScene(updated)
+                onResult(updated)
+                showMessage("Gambar AI gratis berhasil dibuat!")
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal membuat gambar AI.")
+            }
+        }
+    }
+
+    fun generateWithAi(
+        topic: String,
+        style: String,
+        sceneCount: Int,
+        onCreated: (VideoProject) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isGeneratingAi.value = true
+            _aiError.value = null
+            val result = AiScriptGenerator.generateProject(
+                settings = _settings.value,
+                topic = topic,
+                contentStyle = style,
+                sceneCount = sceneCount
+            )
+            _isGeneratingAi.value = false
+            result.onSuccess { project ->
+                val saved = repo.saveProject(project)
+                refreshProjects()
+                openProject(saved)
+                onCreated(saved)
+                showMessage("Skrip & ${saved.scenes.size} adegan berhasil dibuat!")
+            }.onFailure { err ->
+                _aiError.value = err.message ?: "Gagal menghasilkan skrip AI."
+            }
+        }
+    }
+
+    fun clearAiError() {
+        _aiError.value = null
+    }
+
+    fun saveSettings(newSettings: AppSettings) {
+        repo.saveSettings(newSettings)
+        _settings.value = repo.loadSettings()
+        showMessage("Pengaturan tersimpan.")
+    }
+
+    fun startExport(resolution: ExportResolution, includeAudio: Boolean) {
+        val project = _currentProject.value ?: return
+        stopPreviewSpeech()
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            _exportState.value = ExportUiState.Running(ExportProgress(0f, "Memulai ekspor video…"))
+            val result = VideoExporter.exportToGallery(
+                context = getApplication(),
+                project = project,
+                resolution = resolution,
+                includeAudio = includeAudio,
+                onProgress = { prog ->
+                    _exportState.value = ExportUiState.Running(prog)
+                }
+            )
+            result.onSuccess { info ->
+                _exportState.value = ExportUiState.Success(info)
+            }.onFailure { err ->
+                val msg = if (err is kotlinx.coroutines.CancellationException) {
+                    "Ekspor dibatalkan."
+                } else {
+                    err.message ?: "Terjadi kesalahan saat mengekspor video."
+                }
+                _exportState.value = ExportUiState.Error(msg)
+            }
+        }
+    }
+
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
+        _exportState.value = ExportUiState.Idle
+    }
+
+    fun resetExportState() {
+        _exportState.value = ExportUiState.Idle
+    }
+
+    fun showMessage(msg: String) {
+        _toastMessage.value = msg
+    }
+
+    fun consumeMessage() {
+        _toastMessage.value = null
+    }
+
+    private fun preloadProjectBitmaps(project: VideoProject) {
+        project.scenes.mapNotNull { it.imagePath }.distinct().forEach { path ->
+            ensureBitmapLoaded(path)
+        }
+    }
+
+    private fun ensureBitmapLoaded(path: String) {
+        if (bitmapCache.containsKey(path)) return
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                FreeImageFetcher.loadBitmap(path, 720, 1280)
+            }
+            if (bmp != null) {
+                bitmapCache[path] = bmp
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        exportJob?.cancel()
+        runCatching {
+            previewTts?.stop()
+            previewTts?.shutdown()
+        }
+        bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }
+        bitmapCache.clear()
+    }
+}

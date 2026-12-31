@@ -1,0 +1,320 @@
+package com.gerakshorts.studio.ui.components
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.gerakshorts.studio.data.AccentPalette
+import com.gerakshorts.studio.data.CameraMotion
+import com.gerakshorts.studio.data.ColorFilter
+import com.gerakshorts.studio.data.MotionTemplate
+import com.gerakshorts.studio.data.SceneItem
+import com.gerakshorts.studio.data.SceneMode
+import com.gerakshorts.studio.data.TransitionType
+import com.gerakshorts.studio.ui.theme.StudioSurface
+import com.gerakshorts.studio.ui.theme.StudioTextSecondary
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SceneEditorSheet(
+    scene: SceneItem,
+    isFetchingImage: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (SceneItem) -> Unit,
+    onPickGalleryImage: (SceneItem, android.net.Uri, (SceneItem) -> Unit) -> Unit,
+    onGenerateFreeImage: (SceneItem, String, (SceneItem) -> Unit) -> Unit,
+    onTestVoice: (String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var draft by remember(scene.id) { mutableStateOf(scene) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickGalleryImage(draft, uri) { updated -> draft = updated }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = StudioSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Edit Adegan", style = MaterialTheme.typography.titleLarge)
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Tutup")
+                }
+            }
+
+            // Mode selector
+            Text("Mode Visual", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SceneMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = draft.mode == mode,
+                        onClick = { draft = draft.copy(mode = mode) },
+                        label = { Text(mode.label) }
+                    )
+                }
+            }
+
+            // Text content
+            OutlinedTextField(
+                value = draft.badgeText,
+                onValueChange = { draft = draft.copy(badgeText = it.take(20)) },
+                label = { Text("Badge Kecil (opsional, mis. HOOK / FAKTA 1)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = draft.headline,
+                onValueChange = { draft = draft.copy(headline = it.take(60)) },
+                label = { Text("Judul Besar di Layar") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = draft.narration,
+                onValueChange = { draft = draft.copy(narration = it.take(240)) },
+                label = { Text("Narasi Voiceover & Subtitle Karaoke") },
+                minLines = 2,
+                maxLines = 4,
+                trailingIcon = {
+                    IconButton(onClick = { onTestVoice(draft.narration) }) {
+                        Icon(Icons.Rounded.VolumeUp, contentDescription = "Tes suara")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Mode-specific controls
+            if (draft.mode == SceneMode.IMAGE_STORY) {
+                Text("Gambar Adegan", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            photoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        enabled = !isFetchingImage,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Galeri HP")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val prompt = draft.visualPrompt.ifBlank { draft.headline.ifBlank { draft.narration } }
+                            onGenerateFreeImage(draft, prompt) { updated -> draft = updated }
+                        },
+                        enabled = !isFetchingImage,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (isFetchingImage) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("Gambar AI")
+                    }
+                }
+                OutlinedTextField(
+                    value = draft.visualPrompt,
+                    onValueChange = { draft = draft.copy(visualPrompt = it) },
+                    label = { Text("Prompt Gambar AI (Inggris lebih akurat)") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!draft.imagePath.isNullOrBlank()) {
+                    Text(
+                        "Gambar terpasang. Pilih ulang kapan saja atau gunakan efek kamera di bawah.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary
+                    )
+                }
+
+                Text("Gerak Kamera (Ken Burns)", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CameraMotion.entries.forEach { cam ->
+                        FilterChip(
+                            selected = draft.cameraMotion == cam,
+                            onClick = { draft = draft.copy(cameraMotion = cam) },
+                            label = { Text(cam.label) }
+                        )
+                    }
+                }
+
+                Text("Filter Warna", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ColorFilter.entries.forEach { flt ->
+                        FilterChip(
+                            selected = draft.colorFilter == flt,
+                            onClick = { draft = draft.copy(colorFilter = flt) },
+                            label = { Text(flt.label) }
+                        )
+                    }
+                }
+            } else {
+                Text("Template Motion Graphics", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MotionTemplate.entries.forEach { tpl ->
+                        FilterChip(
+                            selected = draft.motionTemplate == tpl,
+                            onClick = { draft = draft.copy(motionTemplate = tpl) },
+                            label = { Text(tpl.label) }
+                        )
+                    }
+                }
+            }
+
+            // Palette colors
+            Text("Palet Warna Aksen", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AccentPalette.entries.forEach { palette ->
+                    val selected = draft.palette == palette
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color(palette.primaryHex))
+                            .border(
+                                width = if (selected) 3.dp else 1.dp,
+                                color = if (selected) Color.White else Color.Transparent,
+                                shape = CircleShape
+                            )
+                            .clickable { draft = draft.copy(palette = palette) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = palette.label,
+                                tint = Color(0xFF0A0D16),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Transition
+            Text("Transisi Masuk", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TransitionType.entries.forEach { tr ->
+                    FilterChip(
+                        selected = draft.transition == tr,
+                        onClick = { draft = draft.copy(transition = tr) },
+                        label = { Text(tr.label) }
+                    )
+                }
+            }
+
+            // Duration slider
+            val seconds = draft.durationMs / 1000f
+            Text(
+                "Durasi Adegan: ${String.format("%.1f", seconds)} detik",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Slider(
+                value = seconds.coerceIn(2f, 10f),
+                onValueChange = { draft = draft.copy(durationMs = (it * 1000f).toLong()) },
+                valueRange = 2f..10f,
+                steps = 15
+            )
+
+            Spacer(Modifier.height(4.dp))
+            Button(
+                onClick = {
+                    onSave(draft)
+                    onDismiss()
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                Text("Simpan Perubahan Adegan")
+            }
+        }
+    }
+}
