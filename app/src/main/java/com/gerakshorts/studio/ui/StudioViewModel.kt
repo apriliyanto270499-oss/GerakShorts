@@ -2,6 +2,7 @@ package com.gerakshorts.studio.ui
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.media.MediaPlayer
 import android.net.Uri
 import android.speech.tts.TextToSpeech
 import androidx.compose.runtime.mutableStateMapOf
@@ -15,8 +16,10 @@ import com.gerakshorts.studio.data.ProjectRepository
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.StarterTemplates
 import com.gerakshorts.studio.data.VideoProject
+import com.gerakshorts.studio.engine.AudioImportHelper
 import com.gerakshorts.studio.engine.ExportProgress
 import com.gerakshorts.studio.engine.ExportResult
+import com.gerakshorts.studio.engine.ImportedAudio
 import com.gerakshorts.studio.engine.VideoExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,6 +71,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private var exportJob: Job? = null
     private var previewTts: TextToSpeech? = null
+    private var previewPlayer: MediaPlayer? = null
     private var ttsReady = false
 
     init {
@@ -99,6 +103,102 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopPreviewSpeech() {
         runCatching { previewTts?.stop() }
+        runCatching {
+            previewPlayer?.stop()
+            previewPlayer?.release()
+        }
+        previewPlayer = null
+    }
+
+    fun playAudioPreview(path: String) {
+        stopPreviewSpeech()
+        runCatching {
+            val player = MediaPlayer().apply {
+                setDataSource(path)
+                setOnCompletionListener { mp ->
+                    runCatching { mp.release() }
+                    if (previewPlayer === mp) previewPlayer = null
+                }
+                prepare()
+                start()
+            }
+            previewPlayer = player
+        }.onFailure {
+            showMessage("Gagal memutar pratinjau audio.")
+        }
+    }
+
+    fun attachAudioToScene(sceneId: String, audio: ImportedAudio, fitDuration: Boolean) {
+        updateProject { project ->
+            project.copy(
+                scenes = project.scenes.map { sc ->
+                    if (sc.id == sceneId) {
+                        val nextDur = if (fitDuration && audio.durationMs > 0L) {
+                            (audio.durationMs + 350L).coerceIn(2000L, 15000L)
+                        } else sc.durationMs
+                        sc.copy(
+                            audioPath = audio.path,
+                            audioDurationMs = audio.durationMs,
+                            durationMs = nextDur
+                        )
+                    } else sc
+                }
+            )
+        }
+        showMessage("Suara natural berhasil dipasang ke adegan!")
+    }
+
+    fun importAudioForScene(
+        scene: SceneItem,
+        uri: Uri,
+        fitDuration: Boolean = true,
+        onResult: (SceneItem) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = AudioImportHelper.importFromUri(getApplication(), uri, "mp3")
+            res.onSuccess { audio ->
+                val nextDur = if (fitDuration && audio.durationMs > 0L) {
+                    (audio.durationMs + 350L).coerceIn(2000L, 15000L)
+                } else scene.durationMs
+                val updated = scene.copy(
+                    audioPath = audio.path,
+                    audioDurationMs = audio.durationMs,
+                    durationMs = nextDur
+                )
+                updateScene(updated)
+                onResult(updated)
+                showMessage("Audio MP3 terpasang (${String.format("%.1fs", audio.durationMs / 1000.0)})!")
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal memuat file audio.")
+            }
+        }
+    }
+
+    fun removeAudioFromScene(scene: SceneItem, onResult: (SceneItem) -> Unit) {
+        stopPreviewSpeech()
+        val updated = scene.copy(audioPath = null, audioDurationMs = 0L)
+        updateScene(updated)
+        onResult(updated)
+        showMessage("Audio kustom dihapus (kembali ke TTS HP).")
+    }
+
+    fun attachBgm(audio: ImportedAudio) {
+        updateProject { it.copy(bgmPath = audio.path) }
+        showMessage("Musik latar (BGM) terpasang!")
+    }
+
+    fun importBgmFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = AudioImportHelper.importFromUri(getApplication(), uri, "mp3")
+            res.onSuccess { attachBgm(it) }
+                .onFailure { err -> showMessage(err.message ?: "Gagal memuat musik latar.") }
+        }
+    }
+
+    fun removeBgm() {
+        stopPreviewSpeech()
+        updateProject { it.copy(bgmPath = null) }
+        showMessage("Musik latar dihapus.")
     }
 
     fun refreshProjects() {
@@ -330,8 +430,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         exportJob?.cancel()
+        stopPreviewSpeech()
         runCatching {
-            previewTts?.stop()
             previewTts?.shutdown()
         }
         bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }

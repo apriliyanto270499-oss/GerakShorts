@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gerakshorts.studio.ui.StudioViewModel
 import com.gerakshorts.studio.ui.components.AiGeneratorDialog
+import com.gerakshorts.studio.ui.screens.AudioBrowserScreen
 import com.gerakshorts.studio.ui.screens.EditorScreen
 import com.gerakshorts.studio.ui.screens.ExportDialog
 import com.gerakshorts.studio.ui.screens.HomeScreen
@@ -40,7 +41,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { HOME, EDITOR, SETTINGS }
+private enum class Screen { HOME, EDITOR, SETTINGS, AUDIO_BROWSER }
 
 @Composable
 private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
@@ -55,6 +56,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
 
     var screen by remember { mutableStateOf(Screen.HOME) }
     var previousScreen by remember { mutableStateOf(Screen.HOME) }
+    var audioTargetSceneId by remember { mutableStateOf<String?>(null) }
     var showAiDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
 
@@ -128,7 +130,57 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             onMoveScene = { id, dir -> vm.moveScene(id, dir) },
                             onPickGalleryImage = { s, uri, cb -> vm.importImageForScene(s, uri, cb) },
                             onGenerateFreeImage = { s, prompt, cb -> vm.fetchFreeAiImageForScene(s, prompt, cb) },
+                            onPickSceneAudio = { s, uri, cb -> vm.importAudioForScene(s, uri, true, cb) },
+                            onOpenSpeechmaBrowser = { sc ->
+                                audioTargetSceneId = sc?.id
+                                vm.stopPreviewSpeech()
+                                screen = Screen.AUDIO_BROWSER
+                            },
+                            onRemoveSceneAudio = { s, cb -> vm.removeAudioFromScene(s, cb) },
+                            onPickBgmUri = { uri -> vm.importBgmFromUri(uri) },
+                            onRemoveBgm = { vm.removeBgm() },
+                            onPreviewAudio = { path -> vm.playAudioPreview(path) },
                             onTestVoice = { text, rate -> vm.speakPreview(text, rate) }
+                        )
+                    }
+                }
+
+                Screen.AUDIO_BROWSER -> {
+                    val proj = currentProject
+                    if (proj == null) {
+                        screen = Screen.HOME
+                    } else {
+                        val targetScene = proj.scenes.firstOrNull { it.id == audioTargetSceneId }
+                        val targetIdx = proj.scenes.indexOfFirst { it.id == audioTargetSceneId }
+                        val isForBgm = targetScene == null
+                        val label = if (targetScene != null) {
+                            "Adegan ${targetIdx + 1}: ${targetScene.headline}"
+                        } else {
+                            "Musik Latar (BGM)"
+                        }
+                        val fullScript = proj.scenes
+                            .mapIndexed { i, sc -> "${i + 1}. ${sc.narration}" }
+                            .joinToString("\n")
+                        AudioBrowserScreen(
+                            targetLabel = label,
+                            narrationText = targetScene?.narration.orEmpty(),
+                            fullScriptText = fullScript,
+                            isForBgm = isForBgm,
+                            onBack = {
+                                vm.stopPreviewSpeech()
+                                screen = Screen.EDITOR
+                            },
+                            onAudioReady = { audio, fitDuration ->
+                                vm.stopPreviewSpeech()
+                                if (targetScene != null) {
+                                    vm.attachAudioToScene(targetScene.id, audio, fitDuration)
+                                } else {
+                                    vm.attachBgm(audio)
+                                }
+                                screen = Screen.EDITOR
+                            },
+                            onPreviewAudio = { path -> vm.playAudioPreview(path) },
+                            onShowMessage = { msg -> vm.showMessage(msg) }
                         )
                     }
                 }

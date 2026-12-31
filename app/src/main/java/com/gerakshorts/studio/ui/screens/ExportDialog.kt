@@ -80,7 +80,11 @@ fun ExportDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Gabungkan suara TTS", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "TTS cadangan (jika belum ada MP3)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
                             Switch(checked = includeAudio, onCheckedChange = { includeAudio = it })
                         }
                     }
@@ -146,7 +150,7 @@ fun ExportDialog(
                         Text("File: ${res.displayName}", style = MaterialTheme.typography.bodyMedium)
                         Text(
                             "Lokasi: Movies/GerakShorts" +
-                                if (res.hasAudio) " (dengan suara TTS)" else " (video saja)",
+                                if (res.hasAudio) " (dengan audio)" else " (video saja)",
                             style = MaterialTheme.typography.bodySmall
                         )
                         OutlinedButton(

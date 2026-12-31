@@ -27,10 +27,13 @@ object TtsAudioSynthesizer {
     suspend fun synthesizeProjectAudio(
         context: Context,
         project: VideoProject,
+        skipSceneIds: Set<String> = emptySet(),
         onStatus: (String) -> Unit
     ): ShortArray? = withContext(Dispatchers.IO) {
         val bounds = project.sceneBounds()
-        val hasText = bounds.any { it.first.narration.isNotBlank() }
+        val hasText = bounds.any { (scene, _, _) ->
+            scene.id !in skipSceneIds && scene.narration.isNotBlank()
+        }
         if (!hasText) return@withContext null
 
         val tts = initTts(context) ?: return@withContext null
@@ -51,9 +54,10 @@ object TtsAudioSynthesizer {
             var synthesizedAny = false
 
             bounds.forEachIndexed { index, (scene, startMs, endMs) ->
+                if (scene.id in skipSceneIds) return@forEachIndexed
                 val text = scene.narration.trim()
                 if (text.isEmpty()) return@forEachIndexed
-                onStatus("Menyiapkan suara adegan ${index + 1}/${bounds.size}…")
+                onStatus("Menyiapkan suara TTS adegan ${index + 1}/${bounds.size}…")
 
                 val wavFile = File(tempDir, "scene_${index}_${UUID.randomUUID()}.wav")
                 val ok = synthesizeToFile(tts, text, wavFile)

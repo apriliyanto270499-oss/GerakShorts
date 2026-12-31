@@ -74,18 +74,87 @@ object VideoExporter {
                 }
             }
 
-            // Step 1: Optional TTS audio synthesis & AAC encode
+            // Step 1: Build mixed audio timeline (custom MP3/Speechma + TTS fallback + BGM)
             var hasAudio = false
-            if (includeAudio) {
-                onProgress(ExportProgress(0.03f, "Menyiapkan suara narasi (TTS)…"))
-                val pcm = TtsAudioSynthesizer.synthesizeProjectAudio(context, project) { msg ->
-                    onProgress(ExportProgress(0.08f, msg))
+            val hasCustomSceneAudio = project.scenes.any { !it.audioPath.isNullOrBlank() }
+            val hasBgm = !project.bgmPath.isNullOrBlank()
+            if (includeAudio || hasCustomSceneAudio || hasBgm) {
+                val sampleRate = AudioImportHelper.TARGET_SAMPLE_RATE
+                val totalSamples = ((project.totalDurationMs.coerceAtLeast(1000L) / 1000.0) * sampleRate)
+                    .toInt()
+                    .coerceAtLeast(sampleRate)
+                val mixedVoice = ShortArray(totalSamples)
+                val hasVoiceAt = BooleanArray(totalSamples)
+                var hasAnyAudio = false
+                val scenesWithCustomAudio = mutableSetOf<String>()
+
+                val bounds = project.sceneBounds()
+                bounds.forEachIndexed { idx, (scene, startMs, endMs) ->
+                    val path = scene.audioPath ?: return@forEachIndexed
+                    onProgress(ExportProgress(0.04f, "Memuat audio adegan ${idx + 1}/${bounds.size}…"))
+                    val pcm = AudioImportHelper.decodeToMonoPcm(path, sampleRate)
+                    if (pcm != null && pcm.isNotEmpty()) {
+                        scenesWithCustomAudio.add(scene.id)
+                        hasAnyAudio = true
+                        val startSample = ((startMs / 1000.0) * sampleRate).toInt().coerceIn(0, totalSamples)
+                        val endSample = ((endMs / 1000.0) * sampleRate).toInt().coerceIn(startSample, totalSamples)
+                        val count = minOf(pcm.size, endSample - startSample)
+                        for (i in 0 until count) {
+                            val dst = startSample + i
+                            val sum = mixedVoice[dst].toInt() + pcm[i].toInt()
+                            mixedVoice[dst] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            hasVoiceAt[dst] = true
+                        }
+                    }
                 }
                 coroutineContext.ensureActive()
-                if (pcm != null && pcm.isNotEmpty()) {
-                    onProgress(ExportProgress(0.14f, "Mengodekan audio AAC…"))
+
+                // Fallback Android TTS only for scenes without custom audio
+                if (includeAudio && scenesWithCustomAudio.size < project.scenes.size) {
+                    onProgress(ExportProgress(0.07f, "Menyiapkan suara TTS cadangan…"))
+                    val ttsPcm = TtsAudioSynthesizer.synthesizeProjectAudio(
+                        context = context,
+                        project = project,
+                        skipSceneIds = scenesWithCustomAudio
+                    ) { msg ->
+                        onProgress(ExportProgress(0.09f, msg))
+                    }
+                    if (ttsPcm != null && ttsPcm.isNotEmpty()) {
+                        hasAnyAudio = true
+                        val count = minOf(ttsPcm.size, totalSamples)
+                        for (i in 0 until count) {
+                            if (!hasVoiceAt[i]) {
+                                val sum = mixedVoice[i].toInt() + ttsPcm[i].toInt()
+                                mixedVoice[i] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                if (ttsPcm[i] != 0.toShort()) hasVoiceAt[i] = true
+                            }
+                        }
+                    }
+                }
+                coroutineContext.ensureActive()
+
+                // Optional looped background music (BGM) with gentle voice ducking
+                val bgmPath = project.bgmPath
+                if (!bgmPath.isNullOrBlank()) {
+                    onProgress(ExportProgress(0.12f, "Mencampur musik latar (BGM)…"))
+                    val bgmPcm = AudioImportHelper.decodeToMonoPcm(bgmPath, sampleRate)
+                    if (bgmPcm != null && bgmPcm.isNotEmpty()) {
+                        hasAnyAudio = true
+                        val baseVol = project.bgmVolume.coerceIn(0f, 1f)
+                        for (i in 0 until totalSamples) {
+                            val vol = if (hasVoiceAt[i]) baseVol * 0.65f else baseVol
+                            val bgSample = (bgmPcm[i % bgmPcm.size] * vol).toInt()
+                            val sum = mixedVoice[i].toInt() + bgSample
+                            mixedVoice[i] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                    }
+                }
+                coroutineContext.ensureActive()
+
+                if (hasAnyAudio) {
+                    onProgress(ExportProgress(0.15f, "Mengodekan audio AAC…"))
                     hasAudio = runCatching {
-                        encodePcmToAacM4a(pcm, TtsAudioSynthesizer.TARGET_SAMPLE_RATE, audioFile)
+                        encodePcmToAacM4a(mixedVoice, sampleRate, audioFile)
                     }.isSuccess && audioFile.exists() && audioFile.length() > 0L
                 }
             }
@@ -93,7 +162,7 @@ object VideoExporter {
             coroutineContext.ensureActive()
 
             // Step 2: Render frames & encode H.264 video
-            val baseProgress = if (includeAudio) 0.18f else 0.04f
+            val baseProgress = if (includeAudio || hasCustomSceneAudio || hasBgm) 0.18f else 0.04f
             val videoSpan = 0.72f
             encodeVideoMp4(
                 project = project,
@@ -320,7 +389,7 @@ object VideoExporter {
     private fun encodePcmToAacM4a(pcm: ShortArray, sampleRate: Int, outputFile: File) {
         val format = MediaFormat.createAudioFormat(AUDIO_MIME, sampleRate, 1).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
         }
 

@@ -1,6 +1,8 @@
 package com.gerakshorts.studio.ui.screens
 
 import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,13 +28,17 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -75,6 +81,7 @@ import com.gerakshorts.studio.ui.components.formatSec
 import com.gerakshorts.studio.ui.theme.StudioBg
 import com.gerakshorts.studio.ui.theme.StudioBorder
 import com.gerakshorts.studio.ui.theme.StudioCyan
+import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
@@ -95,6 +102,12 @@ fun EditorScreen(
     onMoveScene: (String, Int) -> Unit,
     onPickGalleryImage: (SceneItem, android.net.Uri, (SceneItem) -> Unit) -> Unit,
     onGenerateFreeImage: (SceneItem, String, (SceneItem) -> Unit) -> Unit,
+    onPickSceneAudio: (SceneItem, android.net.Uri, (SceneItem) -> Unit) -> Unit,
+    onOpenSpeechmaBrowser: (SceneItem?) -> Unit,
+    onRemoveSceneAudio: (SceneItem, (SceneItem) -> Unit) -> Unit,
+    onPickBgmUri: (android.net.Uri) -> Unit,
+    onRemoveBgm: () -> Unit,
+    onPreviewAudio: (String) -> Unit,
     onTestVoice: (String, Float) -> Unit
 ) {
     var currentTimeMs by remember(project.id) { mutableLongStateOf(0L) }
@@ -102,6 +115,12 @@ fun EditorScreen(
     var showSafeZone by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var editingScene by remember { mutableStateOf<SceneItem?>(null) }
+
+    val bgmPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onPickBgmUri(uri)
+    }
 
     val totalMs = project.totalDurationMs.coerceAtLeast(1000L)
 
@@ -253,8 +272,10 @@ fun EditorScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        "${scene.mode.label} • ${formatSec(scene.durationMs)} • ${scene.transition.label}",
-                                        style = MaterialTheme.typography.bodySmall
+                                        "${scene.mode.label} • ${formatSec(scene.durationMs)} • ${scene.transition.label}" +
+                                            if (!scene.audioPath.isNullOrBlank()) " • MP3" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (!scene.audioPath.isNullOrBlank()) StudioGreen else StudioTextSecondary
                                     )
                                 }
                                 IconButton(
@@ -424,15 +445,94 @@ fun EditorScreen(
                         }
                     }
                     item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(StudioSurface)
+                                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = StudioCyan, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Musik Latar (BGM) & Speechma", style = MaterialTheme.typography.titleMedium)
+                            }
+                            if (!project.bgmPath.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "BGM terpasang (volume ${(project.bgmVolume * 100).toInt()}%)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioGreen,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { project.bgmPath?.let(onPreviewAudio) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Putar BGM", tint = StudioGreen)
+                                    }
+                                    IconButton(
+                                        onClick = onRemoveBgm,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Hapus BGM", tint = StudioRed)
+                                    }
+                                }
+                                Slider(
+                                    value = project.bgmVolume,
+                                    onValueChange = { v -> onUpdateProject { it.copy(bgmVolume = v) } },
+                                    valueRange = 0.05f..0.8f
+                                )
+                            } else {
+                                Text(
+                                    "Opsional: tambahkan musik latar MP3/M4A/WAV agar video makin hidup.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { bgmPicker.launch(arrayOf("audio/*")) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Pilih BGM", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val firstScene = project.scenes.firstOrNull()
+                                        onOpenSpeechmaBrowser(firstScene)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Speechma", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    item {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Sertakan Voiceover TTS Gratis", style = MaterialTheme.typography.titleMedium)
+                                Text("TTS Cadangan (Bawaan HP)", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Suara otomatis dari TTS bawaan HP saat ekspor MP4",
+                                    "Dipakai hanya untuk adegan yang belum punya MP3/Speechma",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -499,6 +599,10 @@ fun EditorScreen(
             onSave = { updated -> onUpdateScene(updated) },
             onPickGalleryImage = onPickGalleryImage,
             onGenerateFreeImage = onGenerateFreeImage,
+            onPickAudioFile = onPickSceneAudio,
+            onOpenSpeechmaBrowser = { sc -> onOpenSpeechmaBrowser(sc) },
+            onRemoveAudio = onRemoveSceneAudio,
+            onPreviewAudio = onPreviewAudio,
             onTestVoice = { text -> onTestVoice(text, project.speechRate) }
         )
     }

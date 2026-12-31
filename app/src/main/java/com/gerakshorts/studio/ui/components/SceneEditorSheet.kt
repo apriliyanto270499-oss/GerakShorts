@@ -22,10 +22,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +61,8 @@ import com.gerakshorts.studio.data.MotionTemplate
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.SceneMode
 import com.gerakshorts.studio.data.TransitionType
+import com.gerakshorts.studio.ui.theme.StudioGreen
+import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
 
@@ -69,6 +75,10 @@ fun SceneEditorSheet(
     onSave: (SceneItem) -> Unit,
     onPickGalleryImage: (SceneItem, android.net.Uri, (SceneItem) -> Unit) -> Unit,
     onGenerateFreeImage: (SceneItem, String, (SceneItem) -> Unit) -> Unit,
+    onPickAudioFile: (SceneItem, android.net.Uri, (SceneItem) -> Unit) -> Unit,
+    onOpenSpeechmaBrowser: (SceneItem) -> Unit,
+    onRemoveAudio: (SceneItem, (SceneItem) -> Unit) -> Unit,
+    onPreviewAudio: (String) -> Unit,
     onTestVoice: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -79,6 +89,14 @@ fun SceneEditorSheet(
     ) { uri ->
         if (uri != null) {
             onPickGalleryImage(draft, uri) { updated -> draft = updated }
+        }
+    }
+
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onPickAudioFile(draft, uri) { updated -> draft = updated }
         }
     }
 
@@ -140,11 +158,71 @@ fun SceneEditorSheet(
                 maxLines = 4,
                 trailingIcon = {
                     IconButton(onClick = { onTestVoice(draft.narration) }) {
-                        Icon(Icons.Rounded.VolumeUp, contentDescription = "Tes suara")
+                        Icon(Icons.Rounded.VolumeUp, contentDescription = "Tes suara TTS")
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             )
+
+            // Natural voiceover (Speechma browser / MP3 import)
+            Text("Suara Voiceover (Speechma / MP3)", style = MaterialTheme.typography.titleMedium)
+            if (!draft.audioPath.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Audio natural terpasang (${formatSec(draft.audioDurationMs)})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioGreen,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { draft.audioPath?.let(onPreviewAudio) },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Putar audio", tint = StudioGreen)
+                    }
+                    IconButton(
+                        onClick = { onRemoveAudio(draft) { updated -> draft = updated } },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Hapus audio", tint = StudioRed)
+                    }
+                }
+            } else {
+                Text(
+                    "Belum ada MP3 kustom (sementara memakai TTS bawaan HP).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onSave(draft)
+                        onDismiss()
+                        onOpenSpeechmaBrowser(draft)
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Buka Speechma", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { audioPicker.launch(arrayOf("audio/*")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pilih MP3", maxLines = 1)
+                }
+            }
 
             // Mode-specific controls
             if (draft.mode == SceneMode.IMAGE_STORY) {

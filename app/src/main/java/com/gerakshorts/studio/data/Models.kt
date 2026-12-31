@@ -92,6 +92,8 @@ data class SceneItem(
     val narration: String = "Tulis narasi atau subtitle singkat di sini.",
     val badgeText: String = "",
     val imagePath: String? = null,
+    val audioPath: String? = null,
+    val audioDurationMs: Long = 0L,
     val visualPrompt: String = "",
     val motionTemplate: MotionTemplate = MotionTemplate.GRADIENT_PARTICLES,
     val cameraMotion: CameraMotion = CameraMotion.ZOOM_IN,
@@ -112,6 +114,8 @@ data class VideoProject(
     val watermarkText: String = "@gerakshorts",
     val includeVoiceover: Boolean = true,
     val speechRate: Float = 1.05f,
+    val bgmPath: String? = null,
+    val bgmVolume: Float = 0.22f,
     val scenes: List<SceneItem> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
