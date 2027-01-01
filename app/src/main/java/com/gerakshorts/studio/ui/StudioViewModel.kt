@@ -10,11 +10,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gerakshorts.studio.data.AiScriptGenerator
 import com.gerakshorts.studio.data.AppSettings
+import com.gerakshorts.studio.data.ErrorLog
 import com.gerakshorts.studio.data.ExportResolution
 import com.gerakshorts.studio.data.FreeImageFetcher
+import com.gerakshorts.studio.data.ProjectBackupManager
 import com.gerakshorts.studio.data.ProjectRepository
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.StarterTemplates
+import com.gerakshorts.studio.data.SubtitleImportHelper
+import com.gerakshorts.studio.data.UserPreset
 import com.gerakshorts.studio.data.VideoProject
 import com.gerakshorts.studio.engine.AudioImportHelper
 import com.gerakshorts.studio.engine.ExportProgress
@@ -45,7 +49,18 @@ sealed interface ExportUiState {
     data class Error(val message: String) : ExportUiState
 }
 
+sealed interface CoverExportState {
+    data object Idle : CoverExportState
+    data class Success(val uri: Uri) : CoverExportState
+    data class Error(val message: String) : CoverExportState
+}
+
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val MAX_CACHED_BITMAPS = 6
+        private const val MAX_HISTORY = 40
+    }
 
     private val repo = ProjectRepository(application)
 
@@ -73,7 +88,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _exportState = MutableStateFlow<ExportUiState>(ExportUiState.Idle)
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
 
-    // In-memory decoded bitmap cache for smooth 9:16 preview playback
+    private val _coverState = MutableStateFlow<CoverExportState>(CoverExportState.Idle)
+    val coverState: StateFlow<CoverExportState> = _coverState.asStateFlow()
+
+    private val _presets = MutableStateFlow<List<UserPreset>>(repo.listPresets())
+    val presets: StateFlow<List<UserPreset>> = _presets.asStateFlow()
+
+    private val _canUndo = MutableStateFlow(false)
+    val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
+
+    private val _canRedo = MutableStateFlow(false)
+    val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
+
+    /** Bounded decoded bitmap cache for smooth preview without unbounded heap growth. */
     val bitmapCache = mutableStateMapOf<String, Bitmap>()
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,6 +108,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var exportJob: Job? = null
     private var saveJob: Job? = null
     private var hasUnsavedChanges = false
+    private val undoStack = ArrayDeque<VideoProject>()
+    private val redoStack = ArrayDeque<VideoProject>()
+    private var lastHistoryMs = 0L
     private var previewTts: TextToSpeech? = null
     private var previewPlayer: MediaPlayer? = null
     private var ttsReady = false
@@ -266,8 +296,50 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openProject(project: VideoProject) {
+        clearHistory()
+        clearBitmapCache()
         _currentProject.value = project
         preloadProjectBitmaps(project)
+    }
+
+    private fun clearHistory() {
+        undoStack.clear()
+        redoStack.clear()
+        lastHistoryMs = 0L
+        _canUndo.value = false
+        _canRedo.value = false
+    }
+
+    private fun clearBitmapCache() {
+        synchronized(bitmapCache) {
+            bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }
+            bitmapCache.clear()
+        }
+    }
+
+    fun undo() {
+        val previous = if (undoStack.isNotEmpty()) undoStack.removeLast() else return
+        val current = _currentProject.value ?: return
+        redoStack.addLast(current)
+        _currentProject.value = previous.copy(updatedAt = System.currentTimeMillis())
+        refreshHistoryFlags()
+        persistProjectAsync(_currentProject.value!!)
+        preloadProjectBitmaps(previous)
+    }
+
+    fun redo() {
+        val next = if (redoStack.isNotEmpty()) redoStack.removeLast() else return
+        val current = _currentProject.value ?: return
+        undoStack.addLast(current)
+        _currentProject.value = next.copy(updatedAt = System.currentTimeMillis())
+        refreshHistoryFlags()
+        persistProjectAsync(_currentProject.value!!)
+        preloadProjectBitmaps(next)
+    }
+
+    private fun refreshHistoryFlags() {
+        _canUndo.value = undoStack.isNotEmpty()
+        _canRedo.value = redoStack.isNotEmpty()
     }
 
     fun createNewProject(): VideoProject {
@@ -293,6 +365,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_currentProject.value?.id == projectId) {
             _currentProject.value = null
             hasUnsavedChanges = false
+            clearBitmapCache()
+            clearHistory()
         }
         // Cancel any debounced save so a deleted project is not recreated moments later.
         saveJob?.cancel()
@@ -315,6 +389,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val cur = _currentProject.value ?: return
         val updated = transform(cur).copy(updatedAt = System.currentTimeMillis())
+        if (updated != cur) {
+            val now = System.currentTimeMillis()
+            val textOnly = cur.copy(title = "", watermarkText = "", scenes = cur.scenes.map {
+                it.copy(narration = "", visualPrompt = "")
+            }) == updated.copy(title = "", watermarkText = "", scenes = updated.scenes.map {
+                it.copy(narration = "", visualPrompt = "")
+            })
+            val coalesce = textOnly && now - lastHistoryMs < 650L &&
+                cur.scenes.size == updated.scenes.size
+            if (!coalesce) {
+                undoStack.addLast(cur)
+                if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+                redoStack.clear()
+            }
+            lastHistoryMs = now
+            refreshHistoryFlags()
+        }
         _currentProject.value = updated
 
         if (saveImmediately) {
@@ -485,11 +576,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         exportJob?.cancel()
         exportJob = viewModelScope.launch {
             _exportState.value = ExportUiState.Running(ExportProgress(0f, "Memulai ekspor video…"))
+            ErrorLog.record("Export", "Start ${project.title} (${resolution.name}, ${project.exportFps.value}fps)")
             val result = VideoExporter.exportToGallery(
                 context = getApplication(),
                 project = project,
                 resolution = resolution,
                 includeAudio = includeAudio,
+                fps = project.exportFps.value,
+                bitrateScale = project.exportBitrateScale,
                 onProgress = { prog ->
                     if (isActive) _exportState.value = ExportUiState.Running(prog)
                 }
@@ -497,15 +591,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!isActive) return@launch
             result.onSuccess { info ->
                 _exportState.value = ExportUiState.Success(info)
+                ErrorLog.record("Export", "Success: ${info.displayName}")
             }.onFailure { err ->
                 val msg = if (err is kotlinx.coroutines.CancellationException) {
                     "Ekspor dibatalkan."
                 } else {
+                    ErrorLog.error("Export", err)
                     err.message ?: "Terjadi kesalahan saat mengekspor video."
                 }
                 _exportState.value = ExportUiState.Error(msg)
             }
         }
+    }
+
+    fun exportCover(resolution: ExportResolution) {
+        val project = _currentProject.value ?: return
+        viewModelScope.launch {
+            _coverState.value = CoverExportState.Idle
+            VideoExporter.exportCoverImage(getApplication(), project, resolution)
+                .onSuccess { uri -> _coverState.value = CoverExportState.Success(uri) }
+                .onFailure { err ->
+                    ErrorLog.error("Cover", err)
+                    _coverState.value = CoverExportState.Error(err.message ?: "Gagal mengekspor sampul.")
+                }
+        }
+    }
+
+    fun resetCoverState() {
+        _coverState.value = CoverExportState.Idle
     }
 
     fun cancelExport() {
@@ -517,6 +630,116 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun resetExportState() {
         _exportState.value = ExportUiState.Idle
     }
+
+    fun savePreset(name: String) {
+        val project = _currentProject.value ?: return
+        val preset = UserPreset.fromProject(project, name)
+        _presets.value = repo.savePreset(preset)
+        showMessage("Preset \"${preset.name}\" tersimpan.")
+    }
+
+    fun applyPreset(preset: UserPreset) {
+        updateProject { preset.applyTo(it) }
+        showMessage("Preset \"${preset.name}\" diterapkan.")
+    }
+
+    fun deletePreset(presetId: String) {
+        _presets.value = repo.deletePreset(presetId)
+        showMessage("Preset dihapus.")
+    }
+
+    fun exportBackup(uri: Uri) {
+        val project = _currentProject.value ?: return
+        flushPendingSave()
+        viewModelScope.launch {
+            ErrorLog.record("Backup", "Export ${project.title}")
+            ProjectBackupManager.exportProject(getApplication(), project, uri)
+                .onSuccess { showMessage("Cadangan .gerakshorts berhasil dibuat.") }
+                .onFailure { err ->
+                    ErrorLog.error("Backup", err)
+                    showMessage(err.message ?: "Gagal membuat cadangan.")
+                }
+        }
+    }
+
+    fun importBackup(uri: Uri) {
+        viewModelScope.launch {
+            ErrorLog.record("Backup", "Import dari Uri")
+            ProjectBackupManager.importProject(getApplication(), uri)
+                .onSuccess { restored ->
+                    val saved = repo.saveProject(restored)
+                    refreshProjects()
+                    openProject(saved)
+                    showMessage("Proyek \"${saved.title}\" berhasil dipulihkan.")
+                }
+                .onFailure { err ->
+                    ErrorLog.error("Backup", err)
+                    showMessage(err.message ?: "Gagal memulihkan cadangan.")
+                }
+        }
+    }
+
+    /** Imports SRT/WebVTT cues and maps them onto the project's scene narrations. */
+    fun importSubtitles(raw: String) {
+        val cues = SubtitleImportHelper.parseSrtOrVtt(raw)
+        if (cues.isEmpty()) {
+            showMessage("Tidak ada subtitle SRT/VTT yang terbaca.")
+            return
+        }
+        updateProject { SubtitleImportHelper.applyCuesToProject(it, cues) }
+        showMessage("${cues.size} subtitle berhasil diterapkan ke adegan.")
+    }
+
+    /** Transcribes a scene's audio with Groq Whisper and distributes sentences across scenes. */
+    fun transcribeSceneAudio(scene: SceneItem, onDone: (Boolean) -> Unit = {}) {
+        val key = _settings.value.groqApiKey
+        val path = scene.audioPath
+        if (key.isBlank()) {
+            showMessage("Isi API Key Groq di Pengaturan untuk transkrip audio.")
+            onDone(false)
+            return
+        }
+        if (path.isNullOrBlank()) {
+            showMessage("Adegan ini belum memiliki file audio.")
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            _isGeneratingAi.value = true
+            ErrorLog.record("Whisper", "Transcribe scene ${scene.id}")
+            val result = AiScriptGenerator.transcribeAudio(key, path)
+            _isGeneratingAi.value = false
+            result.onSuccess { text ->
+                val sentences = SubtitleImportHelper.splitNarrationSentences(text)
+                if (sentences.isEmpty()) {
+                    showMessage("Transkrip kosong.")
+                    onDone(false)
+                    return@onSuccess
+                }
+                updateProject { project ->
+                    val startIdx = project.scenes.indexOfFirst { it.id == scene.id }.coerceAtLeast(0)
+                    project.copy(
+                        scenes = project.scenes.mapIndexed { idx, sc ->
+                            val sentence = sentences.getOrNull(idx - startIdx)
+                            if (idx >= startIdx && !sentence.isNullOrBlank()) {
+                                sc.copy(narration = sentence)
+                            } else sc
+                        }
+                    )
+                }
+                showMessage("Transkrip berhasil diterapkan (${sentences.size} bagian).")
+                onDone(true)
+            }.onFailure { err ->
+                ErrorLog.error("Whisper", err)
+                showMessage(err.message ?: "Gagal mentranskripsi audio.")
+                onDone(false)
+            }
+        }
+    }
+
+    fun errorReportText(): String = ErrorLog.formatReport(getApplication(), includeHistory = true)
+
+    fun clearErrorLog() = ErrorLog.clear()
 
     fun showMessage(msg: String) {
         _toastMessage.value = msg
@@ -536,10 +759,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (bitmapCache.containsKey(path)) return
         viewModelScope.launch {
             val bmp = withContext(Dispatchers.IO) {
-                FreeImageFetcher.loadBitmap(path, 720, 1280)
+                val edge = _settings.value.previewQuality.bitmapMaxEdge
+                val width = (edge * 9 / 16).coerceAtLeast(240)
+                FreeImageFetcher.loadBitmap(path, width, edge)
             }
             if (bmp != null) {
-                bitmapCache[path] = bmp
+                synchronized(bitmapCache) {
+                    bitmapCache[path] = bmp
+                    while (bitmapCache.size > MAX_CACHED_BITMAPS) {
+                        val protected = _currentProject.value?.scenes
+                            ?.mapNotNull { it.imagePath }?.toSet().orEmpty()
+                        val victim = bitmapCache.keys.firstOrNull { it !in protected }
+                            ?: bitmapCache.keys.first()
+                        bitmapCache.remove(victim)?.takeIf { !it.isRecycled }?.recycle()
+                    }
+                }
             }
         }
     }
@@ -559,7 +793,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val tts = previewTts
         previewTts = null
         runCatching { tts?.shutdown() }
-        bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }
-        bitmapCache.clear()
+        clearBitmapCache()
+        clearHistory()
     }
 }
