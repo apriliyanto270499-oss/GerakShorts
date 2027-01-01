@@ -7,6 +7,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.CookieManager
@@ -41,11 +42,24 @@ object AudioImportHelper {
             runCatching {
                 val safeExt = sanitizeExt(extensionHint)
                 val outFile = File(audioDir(context), "aud_${UUID.randomUUID()}.$safeExt")
-                context.contentResolver.openInputStream(uri)?.use { inp ->
-                    FileOutputStream(outFile).use { out ->
-                        inp.copyTo(out)
-                    }
-                } ?: error("Gagal membaca file audio yang dipilih.")
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        FileOutputStream(outFile).use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                require(total <= MAX_AUDIO_BYTES) { "Ukuran file audio melebihi batas 25 MB." }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    } ?: error("Gagal membaca file audio yang dipilih.")
+                } catch (e: Throwable) {
+                    outFile.delete()
+                    throw e
+                }
 
                 if (!outFile.exists() || outFile.length() == 0L) {
                     outFile.delete()
@@ -225,12 +239,12 @@ object AudioImportHelper {
             val pcmOut = ByteArrayOutputStream()
             var inputDone = false
             var outputDone = false
-            var stallCount = 0
+            var lastProgressMs = SystemClock.elapsedRealtime()
 
             while (!outputDone && !isCancelled()) {
                 var madeProgress = false
                 if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(10_000L)
+                    val inIdx = decoder.dequeueInputBuffer(250_000L)
                     if (inIdx >= 0) {
                         val inBuf = decoder.getInputBuffer(inIdx)
                         if (inBuf != null) {
@@ -251,7 +265,7 @@ object AudioImportHelper {
                     }
                 }
 
-                val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
+                val outIdx = decoder.dequeueOutputBuffer(info, 250_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = decoder.outputFormat
@@ -285,10 +299,9 @@ object AudioImportHelper {
                 }
 
                 if (madeProgress) {
-                    stallCount = 0
-                } else {
-                    stallCount++
-                    if (stallCount > 400) break // ~4s-8s stall guard against corrupt streams
+                    lastProgressMs = SystemClock.elapsedRealtime()
+                } else if (SystemClock.elapsedRealtime() - lastProgressMs > 8_000L) {
+                    break // ~8s stall guard against corrupt streams
                 }
             }
 

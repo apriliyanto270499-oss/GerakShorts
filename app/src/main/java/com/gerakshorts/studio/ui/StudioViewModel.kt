@@ -106,12 +106,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun initPreviewTts() {
-        previewTts = TextToSpeech(getApplication()) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                previewTts?.let { TtsAudioSynthesizer.applyBestLanguageAndVoice(it) }
+        var tts: TextToSpeech? = null
+        tts = TextToSpeech(getApplication()) { status ->
+            val active = previewTts
+            if (status == TextToSpeech.SUCCESS && active != null && active === tts) {
+                TtsAudioSynthesizer.applyBestLanguageAndVoice(active)
                 ttsReady = true
             }
         }
+        previewTts = tts
     }
 
     /** Synthesizes (or retrieves cached) WAV file for smooth MediaPlayer TTS preview. */
@@ -151,7 +154,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun playAudioPreview(path: String) {
         stopPreviewSpeech()
         runCatching {
-            val player = MediaPlayer().apply {
+            val player = MediaPlayer()
+            // Assign before prepareAsync so the prepared callback never sees a stale reference.
+            previewPlayer = player
+            player.apply {
                 setDataSource(path)
                 setOnPreparedListener { mp ->
                     if (previewPlayer === mp) {
@@ -172,8 +178,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 prepareAsync()
             }
-            previewPlayer = player
         }.onFailure {
+            runCatching { previewPlayer?.release() }
+            previewPlayer = null
             showMessage("Gagal memutar pratinjau audio.")
         }
     }
@@ -286,6 +293,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _currentProject.value = null
             hasUnsavedChanges = false
         }
+        // Cancel any debounced save so a deleted project is not recreated moments later.
+        saveJob?.cancel()
+        saveJob = null
         ioScope.launch {
             saveMutex.withLock {
                 repo.deleteProject(projectId)
@@ -315,9 +325,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             saveJob?.cancel()
             saveJob = ioScope.launch {
                 delay(350L)
-                val latest = _currentProject.value ?: return@launch
-                if (latest.id != updated.id) return@launch
                 saveMutex.withLock {
+                    // Re-read inside the lock so a newer immediate save cannot be overwritten.
+                    val latest = _currentProject.value ?: return@launch
+                    if (latest.id != updated.id) return@launch
                     repo.saveProject(latest)
                 }
                 hasUnsavedChanges = false
@@ -479,9 +490,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 resolution = resolution,
                 includeAudio = includeAudio,
                 onProgress = { prog ->
-                    _exportState.value = ExportUiState.Running(prog)
+                    if (isActive) _exportState.value = ExportUiState.Running(prog)
                 }
             )
+            if (!isActive) return@launch
             result.onSuccess { info ->
                 _exportState.value = ExportUiState.Success(info)
             }.onFailure { err ->
@@ -532,14 +544,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
-        super.onCleared()
-        flushPendingSave()
+        // Flush any debounced edit synchronously so it cannot be lost when the ViewModel dies.
+        val unsaved = if (hasUnsavedChanges) _currentProject.value else null
+        hasUnsavedChanges = false
         saveJob?.cancel()
+        if (unsaved != null) {
+            runCatching { repo.saveProject(unsaved) }
+        }
+        super.onCleared()
         exportJob?.cancel()
         stopPreviewSpeech()
-        runCatching {
-            previewTts?.shutdown()
-        }
+        ttsReady = false
+        val tts = previewTts
+        previewTts = null
+        runCatching { tts?.shutdown() }
         bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }
         bitmapCache.clear()
     }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.coroutineContext
@@ -198,13 +199,14 @@ object VideoExporter {
             // Step 3: Remux video (+ optional audio)
             onProgress(ExportProgress(0.93f, "Menggabungkan video & audio…"))
             val finalSource = if (hasAudio) {
-                remuxVideoAndAudio(videoFile, audioFile, mergedFile)
+                remuxVideoAndAudio(videoFile, audioFile, mergedFile, checkCancelled)
                 mergedFile
             } else {
                 videoFile
             }
 
             // Step 4: Save to Movies/GerakShorts via MediaStore
+            coroutineContext.ensureActive()
             onProgress(ExportProgress(0.97f, "Menyimpan ke Galeri…"))
             val safeName = project.title
                 .replace(Regex("[^a-zA-Z0-9\\s_-]"), "")
@@ -213,7 +215,7 @@ object VideoExporter {
                 .take(36)
                 .ifBlank { "GerakShorts" }
             val fileName = "${safeName}_${System.currentTimeMillis()}.mp4"
-            val savedUri = saveFileToMovies(context, finalSource, fileName)
+            val savedUri = saveFileToMovies(context, finalSource, fileName, checkCancelled)
 
             onProgress(ExportProgress(1f, "Selesai! Video tersimpan di Galeri."))
             Result.success(ExportResult(savedUri, fileName, hasAudio, audioWarning))
@@ -502,7 +504,12 @@ object VideoExporter {
         }
     }
 
-    private fun remuxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File) {
+    private fun remuxVideoAndAudio(
+        videoFile: File,
+        audioFile: File,
+        outputFile: File,
+        isCancelled: () -> Boolean
+    ) {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -540,6 +547,7 @@ object VideoExporter {
 
             // Interleave video & audio samples in ascending presentation timestamp order
             while (hasVideoSample || hasAudioSample) {
+                if (isCancelled()) error("Ekspor dibatalkan.")
                 val writeVideo = when {
                     hasVideoSample && !hasAudioSample -> true
                     !hasVideoSample && hasAudioSample -> false
@@ -588,7 +596,13 @@ object VideoExporter {
         return -1
     }
 
-    private fun saveFileToMovies(context: Context, source: File, displayName: String): Uri {
+    private fun saveFileToMovies(
+        context: Context,
+        source: File,
+        displayName: String,
+        isCancelled: () -> Boolean
+    ): Uri {
+        if (isCancelled()) error("Ekspor dibatalkan.")
         val resolver = context.contentResolver
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -601,7 +615,7 @@ object VideoExporter {
                 ?: error("Gagal membuat file di Galeri.")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(source).use { inp -> inp.copyTo(out) }
+                    copyWithCancellationCheck(source, out, isCancelled)
                 } ?: error("Gagal menulis video ke Galeri.")
 
                 values.clear()
@@ -619,8 +633,8 @@ object VideoExporter {
                 "GerakShorts"
             ).apply { mkdirs() }
             val dst = File(dir, displayName)
-            FileInputStream(source).use { inp ->
-                FileOutputStream(dst).use { out -> inp.copyTo(out) }
+            FileOutputStream(dst).use { out ->
+                copyWithCancellationCheck(source, out, isCancelled)
             }
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -628,6 +642,22 @@ object VideoExporter {
                 put(MediaStore.Video.Media.DATA, dst.absolutePath)
             }
             resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: Uri.fromFile(dst)
+        }
+    }
+
+    private fun copyWithCancellationCheck(
+        source: File,
+        out: OutputStream,
+        isCancelled: () -> Boolean
+    ) {
+        val buf = ByteArray(64 * 1024)
+        FileInputStream(source).use { inp ->
+            while (true) {
+                if (isCancelled()) error("Ekspor dibatalkan.")
+                val n = inp.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
         }
     }
 }

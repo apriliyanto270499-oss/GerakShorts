@@ -90,12 +90,7 @@ class ProjectRepository(context: Context) {
             ?.trim()
             ?.removePrefix("models/")
             ?: AiProvider.GEMINI.defaultModel
-        val geminiModel = when {
-            rawGeminiModel.isBlank() || rawGeminiModel in DEPRECATED_GEMINI_MODELS -> {
-                AiProvider.GEMINI.defaultModel
-            }
-            else -> rawGeminiModel
-        }
+        val geminiModel = normalizeGeminiModel(rawGeminiModel)
         if (geminiModel != rawGeminiModel) {
             prefs.edit().putString("gemini_model", geminiModel).apply()
         }
@@ -120,10 +115,7 @@ class ProjectRepository(context: Context) {
     }
 
     fun saveSettings(settings: AppSettings) {
-        val normalizedGeminiModel = settings.geminiModel
-            .trim()
-            .removePrefix("models/")
-            .ifEmpty { AiProvider.GEMINI.defaultModel }
+        val normalizedGeminiModel = normalizeGeminiModel(settings.geminiModel)
         val normalizedGroqModel = settings.groqModel
             .trim()
             .ifEmpty { AiProvider.GROQ.defaultModel }
@@ -139,6 +131,13 @@ class ProjectRepository(context: Context) {
     }
 
     companion object {
+        private fun normalizeGeminiModel(raw: String): String {
+            val clean = raw.trim().removePrefix("models/")
+            return if (clean.isBlank() || clean in DEPRECATED_GEMINI_MODELS) {
+                AiProvider.GEMINI.defaultModel
+            } else clean
+        }
+
         private val DEPRECATED_GEMINI_MODELS = setOf(
             "gemini-1.0-pro",
             "gemini-1.5-flash",

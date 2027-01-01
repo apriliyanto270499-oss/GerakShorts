@@ -352,7 +352,8 @@ fun EditorScreen(
         }
     }
 
-    // Stop any one-off TTS test utterance when leaving/pausing timeline playback
+    // Stop any one-off TTS/audio preview when starting timeline playback or muting,
+    // so a test utterance cannot overlap with the synchronized scene audio.
     LaunchedEffect(effectivePlaying, isMuted) {
         if (effectivePlaying || isMuted) {
             onStopSpeech()

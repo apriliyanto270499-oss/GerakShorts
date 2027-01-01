@@ -240,32 +240,34 @@ object AiScriptGenerator {
     }
 
     private fun callGemini(apiKey: String, model: String, prompt: String): String {
-        val body = buildJsonObject {
-            put("contents", buildJsonArray {
-                add(buildJsonObject {
-                    put("parts", buildJsonArray {
-                        add(buildJsonObject {
-                            put("text", prompt)
-                        })
-                    })
-                })
-            })
-            put("generationConfig", buildJsonObject {
-                put("temperature", 0.7)
-                put("responseMimeType", "application/json")
-            })
-        }
-
         val initialModel = model
             .trim()
             .removePrefix("models/")
             .ifBlank { AiProvider.GEMINI.defaultModel }
         val tried = mutableSetOf<String>()
         var currentModel = initialModel
+        var useJsonMime = true
         var lastError: Throwable? = null
 
-        repeat(2) { attempt ->
+        repeat(3) { attempt ->
             tried.add(currentModel)
+            val body = buildJsonObject {
+                put("contents", buildJsonArray {
+                    add(buildJsonObject {
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject {
+                                put("text", prompt)
+                            })
+                        })
+                    })
+                })
+                put("generationConfig", buildJsonObject {
+                    put("temperature", 0.7)
+                    if (useJsonMime) {
+                        put("responseMimeType", "application/json")
+                    }
+                })
+            }
             val encodedModel = URLEncoder.encode(currentModel, "UTF-8")
             val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent"
             try {
@@ -295,11 +297,25 @@ object AiScriptGenerator {
             } catch (e: Throwable) {
                 lastError = e
                 val msg = e.message.orEmpty()
+                val jsonMimeRejected = useJsonMime && (
+                    msg.contains("responseMimeType", ignoreCase = true) ||
+                        msg.contains("response_mime_type", ignoreCase = true) ||
+                        (msg.contains("json", ignoreCase = true) &&
+                            msg.contains("not supported", ignoreCase = true)) ||
+                        (msg.contains("mime type", ignoreCase = true) &&
+                            msg.contains("unsupported", ignoreCase = true))
+                    )
+                if (jsonMimeRejected) {
+                    useJsonMime = false
+                    return@repeat
+                }
                 val modelUnavailable = msg.contains("no longer available", ignoreCase = true) ||
                     msg.contains("not found", ignoreCase = true) ||
+                    msg.contains("not_found", ignoreCase = true) ||
                     msg.contains("deprecated", ignoreCase = true) ||
+                    msg.contains("invalid model", ignoreCase = true) ||
                     msg.contains("not supported for generateContent", ignoreCase = true)
-                if (attempt == 0 && modelUnavailable) {
+                if (attempt < 2 && modelUnavailable) {
                     val suggested = Regex("use models/([a-zA-Z0-9._-]+)", RegexOption.IGNORE_CASE)
                         .find(msg)?.groupValues?.getOrNull(1)
                     val fallback = listOfNotNull(suggested, AiProvider.GEMINI.defaultModel)

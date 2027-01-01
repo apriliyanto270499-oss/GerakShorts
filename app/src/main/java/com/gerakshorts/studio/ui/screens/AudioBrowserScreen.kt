@@ -143,6 +143,7 @@ fun AudioBrowserScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
+                blobTimeoutJob?.cancel()
                 isSavingDownload = true
                 val ext = AudioImportHelper.resolveExtension(context, uri)
                 val res = AudioImportHelper.importFromUri(context, uri, ext)
@@ -398,6 +399,8 @@ fun AudioBrowserScreen(
                                     } else {
                                         runCatching {
                                             ctx.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                        }.onFailure {
+                                            onShowMessage("Tidak ada aplikasi yang bisa membuka tautan ini.")
                                         }
                                         true
                                     }
@@ -425,6 +428,7 @@ fun AudioBrowserScreen(
                                 when {
                                     url.startsWith("data:", ignoreCase = true) -> {
                                         scope.launch {
+                                            blobTimeoutJob?.cancel()
                                             isSavingDownload = true
                                             val res = AudioImportHelper.saveFromDataUrl(ctx, url, guessedName)
                                             isSavingDownload = false
@@ -478,6 +482,7 @@ fun AudioBrowserScreen(
                                     url.startsWith("http://", ignoreCase = true) ||
                                         url.startsWith("https://", ignoreCase = true) -> {
                                         scope.launch {
+                                            blobTimeoutJob?.cancel()
                                             isSavingDownload = true
                                             val res = AudioImportHelper.downloadHttpAudio(
                                                 context = ctx,

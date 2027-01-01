@@ -88,6 +88,7 @@ object TtsAudioSynthesizer {
             }
             val tts = withTimeoutOrNull(10_000L) { initTts(context) } ?: return@withLock null
             val tmp = File(cacheDir, "tts_$key.tmp.wav")
+            if (tmp.exists()) tmp.delete()
             try {
                 applyBestLanguageAndVoice(tts)
                 tts.setSpeechRate(rate)
