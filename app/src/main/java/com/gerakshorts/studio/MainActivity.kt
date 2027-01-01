@@ -25,6 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.gerakshorts.studio.data.ErrorLog
 import com.gerakshorts.studio.ui.StudioViewModel
 import com.gerakshorts.studio.ui.components.AiGeneratorDialog
 import com.gerakshorts.studio.ui.screens.AudioBrowserScreen
@@ -38,6 +39,8 @@ import com.gerakshorts.studio.ui.theme.StudioBg
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ErrorLog.installCrashHandler(application)
+        ErrorLog.record("App", "MainActivity onCreate")
         enableEdgeToEdge()
         setContent {
             GerakShortsTheme {
@@ -58,6 +61,10 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
     val aiError by vm.aiError.collectAsState()
     val isFetchingImage by vm.isFetchingImage.collectAsState()
     val exportState by vm.exportState.collectAsState()
+    val coverState by vm.coverState.collectAsState()
+    val presets by vm.presets.collectAsState()
+    val canUndo by vm.canUndo.collectAsState()
+    val canRedo by vm.canRedo.collectAsState()
     val toastMessage by vm.toastMessage.collectAsState()
 
     var screenName by rememberSaveable { mutableStateOf(Screen.HOME.name) }
@@ -125,6 +132,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                 Screen.HOME -> {
                     HomeScreen(
                         projects = projects,
+                        presets = presets,
                         onNewProject = {
                             vm.createNewProject()
                             navigateTo(Screen.EDITOR)
@@ -145,7 +153,17 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                         onOpenSettings = {
                             setPrevScreen(Screen.HOME)
                             navigateTo(Screen.SETTINGS)
-                        }
+                        },
+                        onApplyPreset = { preset ->
+                            val target = projects.firstOrNull()
+                            if (target != null) {
+                                vm.applyPresetToProject(preset, target)
+                                navigateTo(Screen.EDITOR)
+                            } else vm.showMessage("Buat proyek dulu sebelum menerapkan preset.")
+                        },
+                        onDeletePreset = { vm.deletePreset(it) },
+                        onExportBackup = { proj, uri -> vm.exportBackup(uri, proj) },
+                        onImportBackup = { uri -> vm.importBackup(uri) }
                     )
                 }
 
@@ -157,6 +175,10 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                         EditorScreen(
                             project = proj,
                             bitmapCache = vm.bitmapCache,
+                            previewQuality = settings.previewQuality,
+                            canUndo = canUndo,
+                            canRedo = canRedo,
+                            presets = presets,
                             isFetchingImage = isFetchingImage,
                             isPausedExternally = !isAppInForeground || showAiDialog || showExportDialog,
                             onBack = {
@@ -190,7 +212,13 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             onPreviewAudio = { path -> vm.playAudioPreview(path) },
                             onPrepareTtsPreview = { text, rate -> vm.prepareTtsPreviewAudio(text, rate) },
                             onStopSpeech = { vm.stopPreviewSpeech() },
-                            onTestVoice = { text, rate -> vm.speakPreview(text, rate) }
+                            onTestVoice = { text, rate -> vm.speakPreview(text, rate) },
+                            onUndo = { vm.undo() },
+                            onRedo = { vm.redo() },
+                            onSavePreset = { vm.savePreset(it) },
+                            onApplyPreset = { vm.applyPreset(it) },
+                            onImportSubtitles = { vm.importSubtitles(it) },
+                            onTranscribeAudio = { scene, done -> vm.transcribeSceneAudio(scene, done) }
                         )
                     }
                 }
@@ -239,7 +267,9 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                     SettingsScreen(
                         settings = settings,
                         onBack = { navigateTo(previousScreen) },
-                        onSave = { vm.saveSettings(it) }
+                        onSave = { vm.saveSettings(it) },
+                        errorReportText = { vm.errorReportText() },
+                        onClearErrorLog = { vm.clearErrorLog() }
                     )
                 }
             }
@@ -270,13 +300,19 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
         ExportDialog(
             defaultHighRes = settings.defaultHighRes,
             defaultIncludeAudio = currentProject!!.includeVoiceover,
+            project = currentProject!!,
             exportState = exportState,
+            coverState = coverState,
             onDismiss = {
                 showExportDialog = false
                 vm.resetExportState()
+                vm.resetCoverState()
             },
             onStartExport = { res, includeAudio -> vm.startExport(res, includeAudio) },
-            onCancelExport = { vm.cancelExport() }
+            onCancelExport = { vm.cancelExport() },
+            onUpdateProject = { saveImmediately, transform -> vm.updateProject(saveImmediately, transform) },
+            onExportCover = { res -> vm.exportCover(res) },
+            onResetCoverState = { vm.resetCoverState() }
         )
     }
 }

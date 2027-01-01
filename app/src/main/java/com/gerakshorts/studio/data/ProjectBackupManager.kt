@@ -109,7 +109,9 @@ object ProjectBackupManager {
                             "Arsip cadangan tidak valid."
                         }
                         if (entry.name == "manifest.json") {
-                            manifest = json.decodeFromString(zip.readBytes().toString(Charsets.UTF_8))
+                            manifest = json.decodeFromString<Manifest>(
+                                zip.readBytes().toString(Charsets.UTF_8)
+                            )
                         } else if (entry.name.startsWith("assets/") && entry.name.count { it == '/' } == 1) {
                             val tmp = File(stagingDir, "asset_${staged.size}.bin")
                             val buf = ByteArray(32 * 1024)

@@ -1,6 +1,7 @@
 package com.gerakshorts.studio.engine
 
 import android.content.Context
+import com.gerakshorts.studio.data.SubtitleImportHelper
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -156,6 +157,14 @@ object AudioImportHelper {
             }
         }
     }
+
+    /** Decodes audio at a low sample rate and returns normalized RMS peaks for a waveform. */
+    suspend fun computeWaveformPeaks(path: String?, buckets: Int = 48): FloatArray? =
+        withContext(Dispatchers.IO) {
+            if (path.isNullOrBlank()) return@withContext null
+            val pcm = decodeToMonoPcm(path, targetSampleRate = 4_000) ?: return@withContext null
+            if (pcm.isEmpty()) null else SubtitleImportHelper.computeWaveformPeaks(pcm, buckets)
+        }
 
     fun probeDurationMs(path: String): Long {
         val retriever = MediaMetadataRetriever()

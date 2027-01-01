@@ -477,8 +477,8 @@ object AiScriptGenerator {
                     out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n".toByteArray(Charsets.UTF_8))
                 }
                 out.write(
-                    "--$boundary\r\nContent-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n" +
-                        "Content-Type: application/octet-stream\r\n\r\n".toByteArray(Charsets.UTF_8)
+                    ("--$boundary\r\nContent-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n" +
+                        "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.UTF_8)
                 )
                 out.write(fileBytes)
                 out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))

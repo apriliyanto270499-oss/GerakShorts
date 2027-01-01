@@ -342,17 +342,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _canRedo.value = redoStack.isNotEmpty()
     }
 
+    private fun applySettingsDefaults(project: VideoProject): VideoProject {
+        val s = _settings.value
+        return project.copy(
+            speechRate = s.defaultSpeechRate,
+            exportFps = s.defaultExportFps,
+            exportBitrateScale = s.defaultBitrateScale
+        )
+    }
+
     fun createNewProject(): VideoProject {
-        val created = repo.saveProject(StarterTemplates.emptyProject())
+        val created = repo.saveProject(applySettingsDefaults(StarterTemplates.emptyProject()))
         refreshProjects()
         openProject(created)
         return created
     }
 
     fun createFromTemplate(template: VideoProject): VideoProject {
-        val cloned = template.copy(
+        val cloned = applySettingsDefaults(template).copy(
             id = UUID.randomUUID().toString(),
-            speechRate = _settings.value.defaultSpeechRate,
             scenes = template.scenes.map { it.copy(id = UUID.randomUUID().toString()) }
         )
         val saved = repo.saveProject(cloned)
@@ -391,11 +399,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val updated = transform(cur).copy(updatedAt = System.currentTimeMillis())
         if (updated != cur) {
             val now = System.currentTimeMillis()
-            val textOnly = cur.copy(title = "", watermarkText = "", scenes = cur.scenes.map {
-                it.copy(narration = "", visualPrompt = "")
-            }) == updated.copy(title = "", watermarkText = "", scenes = updated.scenes.map {
-                it.copy(narration = "", visualPrompt = "")
-            })
+            val textOnly = cur.copy(
+                updatedAt = 0L,
+                title = "",
+                watermarkText = "",
+                scenes = cur.scenes.map { it.copy(narration = "", visualPrompt = "") }
+            ) == updated.copy(
+                updatedAt = 0L,
+                title = "",
+                watermarkText = "",
+                scenes = updated.scenes.map { it.copy(narration = "", visualPrompt = "") }
+            )
             val coalesce = textOnly && now - lastHistoryMs < 650L &&
                 cur.scenes.size == updated.scenes.size
             if (!coalesce) {
@@ -548,7 +562,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
             _isGeneratingAi.value = false
             result.onSuccess { project ->
-                val saved = repo.saveProject(project)
+                val saved = repo.saveProject(applySettingsDefaults(project))
                 refreshProjects()
                 openProject(saved)
                 onCreated(saved)
@@ -643,17 +657,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showMessage("Preset \"${preset.name}\" diterapkan.")
     }
 
+    fun applyPresetToProject(preset: UserPreset, project: VideoProject) {
+        if (_currentProject.value?.id != project.id) openProject(project)
+        applyPreset(preset)
+    }
+
     fun deletePreset(presetId: String) {
         _presets.value = repo.deletePreset(presetId)
         showMessage("Preset dihapus.")
     }
 
-    fun exportBackup(uri: Uri) {
-        val project = _currentProject.value ?: return
-        flushPendingSave()
+    fun exportBackup(uri: Uri, project: VideoProject? = null) {
+        val target = project ?: _currentProject.value ?: return
+        if (target.id == _currentProject.value?.id) flushPendingSave()
         viewModelScope.launch {
-            ErrorLog.record("Backup", "Export ${project.title}")
-            ProjectBackupManager.exportProject(getApplication(), project, uri)
+            ErrorLog.record("Backup", "Export ${target.title}")
+            ProjectBackupManager.exportProject(getApplication(), target, uri)
                 .onSuccess { showMessage("Cadangan .gerakshorts berhasil dibuat.") }
                 .onFailure { err ->
                     ErrorLog.error("Backup", err)

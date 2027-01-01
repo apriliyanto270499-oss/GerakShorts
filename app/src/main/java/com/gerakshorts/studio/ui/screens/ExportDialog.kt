@@ -2,6 +2,7 @@ package com.gerakshorts.studio.ui.screens
 
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +21,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,7 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.gerakshorts.studio.data.ExportFps
 import com.gerakshorts.studio.data.ExportResolution
+import com.gerakshorts.studio.data.VideoProject
+import com.gerakshorts.studio.ui.CoverExportState
 import com.gerakshorts.studio.ui.ExportUiState
 import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioRed
@@ -41,10 +46,15 @@ import com.gerakshorts.studio.ui.theme.StudioRed
 fun ExportDialog(
     defaultHighRes: Boolean,
     defaultIncludeAudio: Boolean,
+    project: VideoProject,
     exportState: ExportUiState,
+    coverState: CoverExportState,
     onDismiss: () -> Unit,
     onStartExport: (ExportResolution, Boolean) -> Unit,
-    onCancelExport: () -> Unit
+    onCancelExport: () -> Unit,
+    onUpdateProject: (Boolean, (VideoProject) -> VideoProject) -> Unit,
+    onExportCover: (ExportResolution) -> Unit,
+    onResetCoverState: () -> Unit
 ) {
     val context = LocalContext.current
     var resolution by remember {
@@ -86,6 +96,69 @@ fun ExportDialog(
                                 modifier = Modifier.weight(1f)
                             )
                             Switch(checked = includeAudio, onCheckedChange = { includeAudio = it })
+                        }
+                        Text("Kecepatan Frame (FPS)", style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ExportFps.entries.forEach { option ->
+                                FilterChip(
+                                    selected = project.exportFps == option,
+                                    onClick = { onUpdateProject(true) { it.copy(exportFps = option) } },
+                                    label = { Text("${option.value} fps") }
+                                )
+                            }
+                        }
+                        Text(
+                            "Kualitas Bitrate: ${"%.1f".format(project.exportBitrateScale)}x",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Slider(
+                            value = project.exportBitrateScale,
+                            onValueChange = { scale ->
+                                onUpdateProject(false) {
+                                    it.copy(exportBitrateScale = scale.coerceIn(0.5f, 1.5f))
+                                }
+                            },
+                            valueRange = 0.5f..1.5f,
+                            steps = 9
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text("Sampul / Thumbnail", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Ambil bingkai sampul dari ${"%.1f".format(project.coverTimeMs / 1000.0)} detik",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Slider(
+                            value = project.coverTimeMs.toFloat(),
+                            onValueChange = { ms ->
+                                onUpdateProject(false) {
+                                    it.copy(coverTimeMs = ms.coerceIn(0f, it.totalDurationMs.toFloat()))
+                                }
+                            },
+                            valueRange = 0f..project.totalDurationMs.coerceAtLeast(1000L).toFloat()
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onResetCoverState()
+                                onExportCover(resolution)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Simpan Sampul ke Galeri")
+                        }
+                        when (coverState) {
+                            is CoverExportState.Success -> Text(
+                                "Sampul disimpan di Pictures/GerakShorts.",
+                                color = StudioGreen,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            is CoverExportState.Error -> Text(
+                                coverState.message,
+                                color = StudioRed,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            CoverExportState.Idle -> Unit
                         }
                     }
                 },

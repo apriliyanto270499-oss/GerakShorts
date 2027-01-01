@@ -21,9 +21,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -60,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import com.gerakshorts.studio.data.AiProvider
 import com.gerakshorts.studio.data.AiScriptGenerator
 import com.gerakshorts.studio.data.AppSettings
+import com.gerakshorts.studio.data.ExportFps
+import com.gerakshorts.studio.data.PreviewQuality
 import com.gerakshorts.studio.ui.theme.StudioBg
 import com.gerakshorts.studio.ui.theme.StudioBorder
 import com.gerakshorts.studio.ui.theme.StudioCyan
@@ -74,7 +78,9 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     settings: AppSettings,
     onBack: () -> Unit,
-    onSave: (AppSettings) -> Unit
+    onSave: (AppSettings) -> Unit,
+    errorReportText: () -> String = { "" },
+    onClearErrorLog: () -> Unit = {}
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
     var showGeminiKey by remember { mutableStateOf(false) }
@@ -123,7 +129,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                "Aplikasi ini bisa dipakai 100% gratis tanpa API key. Jika ingin fitur pembuatan skrip otomatis dengan AI, ambil key gratis lalu tempel di sini. Key disimpan lokal hanya di HP kamu.",
+                "Aplikasi ini bisa dipakai 100% gratis tanpa API key. Jika ingin fitur pembuatan skrip otomatis dengan AI, ambil key gratis lalu tempel di sini. Key disimpan terenkripsi lokal hanya di HP kamu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
@@ -288,6 +294,132 @@ fun SettingsScreen(
                     checked = draft.defaultHighRes,
                     onCheckedChange = { draft = draft.copy(defaultHighRes = it) }
                 )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Kualitas Pratinjau", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Pilih \"Hemat\" jika HP terasa panas atau pratinjau tersendat. Ekspor tetap mengikuti resolusi pilihan.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PreviewQuality.entries.forEach { q ->
+                        FilterChip(
+                            selected = draft.previewQuality == q,
+                            onClick = { draft = draft.copy(previewQuality = q) },
+                            label = { Text(q.label) }
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Default FPS Ekspor", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ExportFps.entries.forEach { option ->
+                        FilterChip(
+                            selected = draft.defaultExportFps == option,
+                            onClick = { draft = draft.copy(defaultExportFps = option) },
+                            label = { Text(option.label) }
+                        )
+                    }
+                }
+                Text(
+                    "Default Bitrate: ${"%.1f".format(draft.defaultBitrateScale)}x",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Slider(
+                    value = draft.defaultBitrateScale,
+                    onValueChange = { draft = draft.copy(defaultBitrateScale = it) },
+                    valueRange = 0.5f..1.5f,
+                    steps = 9
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(StudioSurface)
+                    .border(1.dp, StudioBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Panduan TTS Offline (Tanpa Internet)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Voiceover memakai mesin Text-to-Speech bawaan Android yang bekerja offline setelah data suara diunduh sekali:\n" +
+                        "1. Buka Pengaturan HP → Sistem → Bahasa & input → Text-to-Speech.\n" +
+                        "2. Pilih mesin Google TTS (atau mesin lain yang mendukung Bahasa Indonesia).\n" +
+                        "3. Tekan ikon unduh pada Bahasa Indonesia (Indonesia / id-ID) dan tunggu selesai.\n" +
+                        "4. Kembali ke GerakShorts → Pengaturan → tes dengan tombol \"Uji Suara\" di editor.\n" +
+                        "Jika paket suara belum terpasang, aplikasi tetap menampilkan subtitle & video tanpa voiceover.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+                OutlinedButton(
+                    onClick = { openUrl("android.settings.TTS_SETTINGS") },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Buka Pengaturan TTS HP")
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(StudioSurface)
+                    .border(1.dp, StudioBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Rounded.BugReport,
+                        contentDescription = null,
+                        tint = StudioCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Log Error & Laporan Masalah", style = MaterialTheme.typography.titleMedium)
+                }
+                Text(
+                    "Jika terjadi error, bagikan log diagnostik (tanpa API key) agar masalah lebih mudah dilacak.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "GerakShorts Diagnostic Log")
+                                putExtra(Intent.EXTRA_TEXT, errorReportText())
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(share, "Bagikan Log Error"))
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bagikan Log", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onClearErrorLog,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Bersihkan", maxLines = 1)
+                    }
+                }
             }
 
             Spacer(Modifier.height(8.dp))

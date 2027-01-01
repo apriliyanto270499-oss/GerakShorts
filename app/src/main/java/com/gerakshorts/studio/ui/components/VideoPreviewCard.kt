@@ -52,6 +52,7 @@ fun VideoPreviewCard(
     isMuted: Boolean,
     showSafeZone: Boolean,
     previewHeight: Dp,
+    previewQuality: com.gerakshorts.studio.data.PreviewQuality = com.gerakshorts.studio.data.PreviewQuality.BALANCED,
     bitmapCache: Map<String, Bitmap>,
     onTogglePlay: () -> Unit,
     onRestart: () -> Unit,
@@ -84,7 +85,8 @@ fun VideoPreviewCard(
                         project = project,
                         timeMs = currentTimeMs,
                         bitmapLookup = { path -> path?.let { bitmapCache[it] } },
-                        showSafeZone = showSafeZone
+                        showSafeZone = showSafeZone,
+                        quality = previewQuality
                     )
                 }
             }

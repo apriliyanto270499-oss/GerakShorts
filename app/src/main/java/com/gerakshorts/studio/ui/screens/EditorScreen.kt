@@ -30,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -77,15 +80,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gerakshorts.studio.data.PreviewQuality
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.SceneMode
+import com.gerakshorts.studio.data.SubtitleFont
 import com.gerakshorts.studio.data.SubtitlePosition
 import com.gerakshorts.studio.data.SubtitleStyle
+import com.gerakshorts.studio.data.UserPreset
 import com.gerakshorts.studio.data.VideoProject
+import com.gerakshorts.studio.engine.AudioImportHelper
 import com.gerakshorts.studio.ui.components.SceneEditorSheet
 import com.gerakshorts.studio.ui.components.VideoPreviewCard
 import com.gerakshorts.studio.ui.components.formatSec
@@ -106,6 +114,10 @@ import kotlin.math.abs
 fun EditorScreen(
     project: VideoProject,
     bitmapCache: Map<String, Bitmap>,
+    previewQuality: PreviewQuality,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    presets: List<UserPreset>,
     isFetchingImage: Boolean,
     isPausedExternally: Boolean,
     onBack: () -> Unit,
@@ -126,7 +138,13 @@ fun EditorScreen(
     onPreviewAudio: (String) -> Unit,
     onPrepareTtsPreview: suspend (String, Float) -> String?,
     onStopSpeech: () -> Unit,
-    onTestVoice: (String, Float) -> Unit
+    onTestVoice: (String, Float) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onSavePreset: (String) -> Unit,
+    onApplyPreset: (UserPreset) -> Unit,
+    onImportSubtitles: (String) -> Unit,
+    onTranscribeAudio: (SceneItem, (Boolean) -> Unit) -> Unit
 ) {
     var currentTimeMs by remember(project.id) { mutableLongStateOf(0L) }
     var loopEpoch by remember(project.id) { mutableIntStateOf(0) }
@@ -136,13 +154,30 @@ fun EditorScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var editingSceneId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteSceneId by remember { mutableStateOf<String?>(null) }
+    var presetName by remember { mutableStateOf("") }
+    var showOnboarding by remember(project.id) {
+        mutableStateOf(project.scenes.all { it.imagePath.isNullOrBlank() && it.audioPath.isNullOrBlank() } &&
+            project.subtitleStyle == SubtitleStyle.KARAOKE_YELLOW && project.title == "Shorts Baru")
+    }
 
     val listState = rememberLazyListState()
+    val context = LocalContext.current
+    var showImportError by remember { mutableStateOf<String?>(null) }
 
     val bgmPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) onPickBgmUri(uri)
+    }
+    val srtPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val raw = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+            if (raw != null) onImportSubtitles(raw) else showImportError = "Gagal membaca file subtitle."
+        }
     }
 
     val totalMs = project.totalDurationMs.coerceAtLeast(1000L)
@@ -421,6 +456,12 @@ fun EditorScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onUndo, enabled = canUndo) {
+                        Icon(Icons.Rounded.Undo, contentDescription = "Urungkan (Undo)")
+                    }
+                    IconButton(onClick = onRedo, enabled = canRedo) {
+                        Icon(Icons.Rounded.Redo, contentDescription = "Ulangi (Redo)")
+                    }
                     Button(
                         onClick = onOpenExport,
                         shape = RoundedCornerShape(12.dp),
@@ -449,6 +490,7 @@ fun EditorScreen(
                 isMuted = isMuted,
                 showSafeZone = showSafeZone,
                 previewHeight = animatedPreviewHeight,
+                previewQuality = previewQuality,
                 bitmapCache = bitmapCache,
                 onTogglePlay = { isPlaying = !isPlaying },
                 onRestart = {
@@ -460,6 +502,32 @@ fun EditorScreen(
                 onToggleSafeZone = { showSafeZone = !showSafeZone },
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
+
+            // First-time / empty-project onboarding
+            if (showOnboarding) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(StudioSurface)
+                        .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Panduan Cepat Membuat Shorts", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "1. Ketuk kartu adegan untuk mengisi teks, memilih foto/gambar AI, atau memasang MP3.\n" +
+                            "2. Tab \"Subtitle & Suara\": atur font, karaoke/typewriter, BGM, SRT & transkrip Groq Whisper.\n" +
+                            "3. Tekan Undo/Redo di kanan atas bila salah, lalu Ekspor MP4 ke Galeri.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary
+                    )
+                    TextButton(onClick = { showOnboarding = false }) {
+                        Text("Mengerti, sembunyikan")
+                    }
+                }
+            }
 
             // Tabs: Timeline Adegan / Subtitle & Suara
             TabRow(
@@ -733,6 +801,129 @@ fun EditorScreen(
                     }
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Font Subtitle", style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SubtitleFont.entries.forEach { font ->
+                                    FilterChip(
+                                        selected = project.subtitleFont == font,
+                                        onClick = { onUpdateProject(true) { it.copy(subtitleFont = font) } },
+                                        label = { Text(font.label) }
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Efek Ketik (Typewriter)", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "Subtitle muncul kata demi kata mengikuti durasi adegan",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Switch(
+                                    checked = project.subtitleTypewriter,
+                                    onCheckedChange = { v -> onUpdateProject(true) { it.copy(subtitleTypewriter = v) } }
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        if (showImportError != null) {
+                            Text(showImportError!!, color = StudioRed, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(StudioSurface)
+                                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.TextFields, contentDescription = null, tint = StudioCyan, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Impor Subtitle & Transkrip", style = MaterialTheme.typography.titleMedium)
+                            }
+                            Text(
+                                "Impor file .srt / .vtt untuk mengisi narasi tiap adegan, atau transkrip audio adegan dengan Groq Whisper (butuh API Key Groq).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioTextSecondary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { srtPicker.launch(arrayOf("text/plain", "application/x-subrip", "*/*")) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Impor SRT", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val target = activeScene ?: project.scenes.firstOrNull()
+                                        if (target != null) onTranscribeAudio(target) {}
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Whisper AI", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(StudioSurface)
+                                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Preset Tampilan Saya", style = MaterialTheme.typography.titleMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = presetName,
+                                    onValueChange = { presetName = it.take(32) },
+                                    label = { Text("Nama preset") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        onSavePreset(presetName)
+                                        presetName = ""
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Simpan")
+                                }
+                            }
+                            if (presets.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    presets.forEach { p ->
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { onApplyPreset(p) },
+                                            label = { Text(p.name) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Posisi Subtitle", style = MaterialTheme.typography.titleMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SubtitlePosition.entries.forEach { pos ->
@@ -809,6 +1000,24 @@ fun EditorScreen(
                                         onUpdateProject(false) { it.copy(bgmVolume = v) }
                                     },
                                     valueRange = 0.05f..0.8f
+                                )
+                                Text(
+                                    "Fade In: ${(project.bgmFadeInMs / 100).toInt() / 10.0}s • Fade Out: ${(project.bgmFadeOutMs / 100).toInt() / 10.0}s",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Slider(
+                                    value = project.bgmFadeInMs.toFloat(),
+                                    onValueChange = { v ->
+                                        onUpdateProject(false) { it.copy(bgmFadeInMs = v.toLong()) }
+                                    },
+                                    valueRange = 0f..4000f
+                                )
+                                Slider(
+                                    value = project.bgmFadeOutMs.toFloat(),
+                                    onValueChange = { v ->
+                                        onUpdateProject(false) { it.copy(bgmFadeOutMs = v.toLong()) }
+                                    },
+                                    valueRange = 0f..4000f
                                 )
                             } else {
                                 Text(
@@ -957,7 +1166,8 @@ fun EditorScreen(
             onOpenSpeechmaBrowser = { sc -> onOpenSpeechmaBrowser(sc) },
             onRemoveAudio = onRemoveSceneAudio,
             onPreviewAudio = onPreviewAudio,
-            onTestVoice = { text -> onTestVoice(text, project.speechRate) }
+            onTestVoice = { text -> onTestVoice(text, project.speechRate) },
+            onLoadWaveform = { path -> AudioImportHelper.computeWaveformPeaks(path) }
         )
     }
 }

@@ -3,6 +3,7 @@ package com.gerakshorts.studio.ui.components
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -45,6 +46,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +63,7 @@ import com.gerakshorts.studio.data.MotionTemplate
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.SceneMode
 import com.gerakshorts.studio.data.TransitionType
+import com.gerakshorts.studio.ui.theme.StudioCyan
 import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
@@ -79,10 +82,16 @@ fun SceneEditorSheet(
     onOpenSpeechmaBrowser: (SceneItem) -> Unit,
     onRemoveAudio: (SceneItem, (SceneItem) -> Unit) -> Unit,
     onPreviewAudio: (String) -> Unit,
-    onTestVoice: (String) -> Unit
+    onTestVoice: (String) -> Unit,
+    onLoadWaveform: suspend (String?) -> FloatArray? = { null }
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by remember(scene.id) { mutableStateOf(scene) }
+    var waveform by remember(scene.id) { mutableStateOf<FloatArray?>(null) }
+
+    LaunchedEffect(draft.audioPath) {
+        waveform = onLoadWaveform(draft.audioPath)
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -221,6 +230,78 @@ fun SceneEditorSheet(
                     Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Pilih MP3", maxLines = 1)
+                }
+            }
+
+            // Audio waveform & trim controls
+            if (!draft.audioPath.isNullOrBlank()) {
+                val audioTotalMs = draft.audioDurationMs.coerceAtLeast(1000L)
+                val trimStart = draft.audioTrimStartMs.coerceIn(0L, audioTotalMs)
+                val trimEnd = if (draft.audioTrimEndMs > trimStart) {
+                    draft.audioTrimEndMs.coerceIn(trimStart, audioTotalMs)
+                } else audioTotalMs
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(StudioSurface.copy(alpha = 0.55f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Potong Audio (Trim)", style = MaterialTheme.typography.titleMedium)
+                    val peaks = waveform
+                    if (peaks != null && peaks.isNotEmpty()) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF0C1322))
+                        ) {
+                            val barW = size.width / peaks.size
+                            val startFrac = trimStart.toFloat() / audioTotalMs
+                            val endFrac = trimEnd.toFloat() / audioTotalMs
+                            peaks.forEachIndexed { idx, amp ->
+                                val frac = (idx + 0.5f) / peaks.size
+                                val active = frac in startFrac..endFrac
+                                val h = (amp * size.height * 0.86f).coerceAtLeast(2f)
+                                drawRect(
+                                    color = if (active) StudioCyan else Color(0xFF475569),
+                                    topLeft = androidx.compose.ui.geometry.Offset(idx * barW, (size.height - h) / 2f),
+                                    size = androidx.compose.ui.geometry.Size((barW - 1f).coerceAtLeast(1f), h)
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Gelombang audio sedang dimuat…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioTextSecondary
+                        )
+                    }
+                    Text(
+                        "Mulai: ${String.format("%.1f", trimStart / 1000.0)}s • Akhir: ${String.format("%.1f", trimEnd / 1000.0)}s",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Slider(
+                        value = trimStart.toFloat(),
+                        onValueChange = { ms ->
+                            draft = draft.copy(audioTrimStartMs = ms.toLong().coerceAtMost(trimEnd - 200L).coerceAtLeast(0L))
+                        },
+                        valueRange = 0f..audioTotalMs.toFloat()
+                    )
+                    Slider(
+                        value = trimEnd.toFloat(),
+                        onValueChange = { ms ->
+                            draft = draft.copy(audioTrimEndMs = ms.toLong().coerceIn(trimStart + 200L, audioTotalMs))
+                        },
+                        valueRange = 0f..audioTotalMs.toFloat()
+                    )
+                    OutlinedButton(
+                        onClick = { draft = draft.copy(audioTrimStartMs = 0L, audioTrimEndMs = 0L) }
+                    ) {
+                        Text("Atur Ulang Trim")
+                    }
                 }
             }
 
