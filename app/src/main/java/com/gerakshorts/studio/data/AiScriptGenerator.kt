@@ -17,7 +17,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -405,6 +407,90 @@ object AiScriptGenerator {
             }
         }
         throw (lastError ?: IllegalStateException("Gagal menghubungi Groq."))
+    }
+
+    /**
+     * Transcribes an audio file into Indonesian text using Groq Whisper (free tier).
+     * Falls back to whisper-large-v3 if the turbo model is unavailable.
+     */
+    suspend fun transcribeAudio(
+        apiKey: String,
+        filePath: String,
+        language: String = "id"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            require(cleanKey.isNotEmpty()) { "API Key Groq belum diisi. Buka Pengaturan terlebih dahulu." }
+            val file = File(filePath)
+            require(file.isFile && file.length() > 0L) { "File audio untuk transkrip tidak ditemukan." }
+            require(file.length() <= 24L * 1024 * 1024) { "Audio terlalu besar untuk transkrip (maks 24 MB)." }
+
+            val models = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+            var lastError: Throwable? = null
+            for (model in models) {
+                try {
+                    val response = postMultipart(
+                        urlStr = "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers = mapOf("Authorization" to "Bearer $cleanKey"),
+                        fields = mapOf("model" to model, "language" to language, "response_format" to "json"),
+                        fileField = "file",
+                        fileName = file.name.ifBlank { "audio.mp3" },
+                        fileBytes = file.readBytes()
+                    )
+                    val text = json.parseToJsonElement(response).jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                    require(!text.isNullOrBlank()) { "Transkrip kosong dari Groq Whisper." }
+                    return@runCatching text.trim()
+                } catch (e: Throwable) {
+                    lastError = e
+                    val msg = e.message.orEmpty()
+                    val unavailable = msg.contains("model", ignoreCase = true) &&
+                        (msg.contains("not found", ignoreCase = true) ||
+                            msg.contains("decommissioned", ignoreCase = true) ||
+                            msg.contains("does not exist", ignoreCase = true))
+                    if (!unavailable) throw e
+                }
+            }
+            throw (lastError ?: IllegalStateException("Gagal mentranskripsi audio."))
+        }
+    }
+
+    private fun postMultipart(
+        urlStr: String,
+        headers: Map<String, String>,
+        fields: Map<String, String>,
+        fileField: String,
+        fileName: String,
+        fileBytes: ByteArray
+    ): String {
+        val boundary = "----GerakShortsBoundary${System.currentTimeMillis()}"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 20_000
+            readTimeout = 90_000
+            doOutput = true
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        return try {
+            conn.outputStream.use { out: OutputStream ->
+                fields.forEach { (key, value) ->
+                    out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n".toByteArray(Charsets.UTF_8))
+                }
+                out.write(
+                    "--$boundary\r\nContent-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n" +
+                        "Content-Type: application/octet-stream\r\n\r\n".toByteArray(Charsets.UTF_8)
+                )
+                out.write(fileBytes)
+                out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.let { BufferedReader(InputStreamReader(it)).readText() }.orEmpty()
+            if (code !in 200..299) error(parseErrorMessage(code, text))
+            text
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun getJson(urlStr: String, headers: Map<String, String>): String {

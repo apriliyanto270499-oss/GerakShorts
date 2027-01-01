@@ -20,13 +20,16 @@ import com.gerakshorts.studio.data.AccentPalette
 import com.gerakshorts.studio.data.CameraMotion
 import com.gerakshorts.studio.data.ColorFilter
 import com.gerakshorts.studio.data.MotionTemplate
+import com.gerakshorts.studio.data.PreviewQuality
 import com.gerakshorts.studio.data.SceneItem
 import com.gerakshorts.studio.data.SceneMode
+import com.gerakshorts.studio.data.SubtitleFont
 import com.gerakshorts.studio.data.SubtitleStyle
 import com.gerakshorts.studio.data.TransitionType
 import com.gerakshorts.studio.data.VideoProject
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -46,6 +49,11 @@ object SceneRenderer {
     private val wavePath = Path()
     private val tempRect = RectF()
     private val boldTypeface: Typeface by lazy { Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
+    private val fontCache: Map<SubtitleFont, Typeface> by lazy {
+        SubtitleFont.entries.associateWith { font ->
+            runCatching { Typeface.create(font.family, Typeface.BOLD) }.getOrDefault(boldTypeface)
+        }
+    }
     private val colorFilterCache: Map<ColorFilter, ColorMatrixColorFilter?> by lazy {
         mapOf(
             ColorFilter.NONE to null,
@@ -96,8 +104,10 @@ object SceneRenderer {
         project: VideoProject,
         timeMs: Long,
         bitmapLookup: (String?) -> Bitmap?,
-        showSafeZone: Boolean = false
+        showSafeZone: Boolean = false,
+        quality: PreviewQuality = PreviewQuality.HIGH
     ) {
+        val lowDetail = quality == PreviewQuality.LOW
         val w = width.toFloat()
         val h = height.toFloat()
         val scale = w / 720f
@@ -131,21 +141,21 @@ object SceneRenderer {
 
             when (scene.transition) {
                 TransitionType.FADE -> {
-                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup, lowDetail)
                     val save = canvas.saveLayerAlpha(0f, 0f, w, h, (t * 255).toInt().coerceIn(0, 255))
-                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup, lowDetail)
                     canvas.restoreToCount(save)
                 }
 
                 TransitionType.SLIDE_LEFT -> {
                     canvas.save()
                     canvas.translate(-w * t, 0f)
-                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup, lowDetail)
                     canvas.restore()
 
                     canvas.save()
                     canvas.translate(w * (1f - t), 0f)
-                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup, lowDetail)
                     canvas.restore()
                 }
 
@@ -153,22 +163,22 @@ object SceneRenderer {
                     canvas.save()
                     val prevScale = 1f + 0.14f * t
                     canvas.scale(prevScale, prevScale, w * 0.5f, h * 0.5f)
-                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, prev.first, 1f, prevDur, bitmapLookup, lowDetail)
                     canvas.restore()
 
                     val save = canvas.saveLayerAlpha(0f, 0f, w, h, (t * 255).toInt().coerceIn(0, 255))
                     val nextScale = 1.12f - 0.12f * t
                     canvas.scale(nextScale, nextScale, w * 0.5f, h * 0.5f)
-                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup, lowDetail)
                     canvas.restoreToCount(save)
                 }
 
                 TransitionType.CUT -> {
-                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup)
+                    drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup, lowDetail)
                 }
             }
         } else {
-            drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup)
+            drawSceneContent(canvas, w, h, scale, scene, progress, localMs, bitmapLookup, lowDetail)
         }
 
         // Overlay typography & subtitles
@@ -197,7 +207,8 @@ object SceneRenderer {
         scene: SceneItem,
         progress: Float,
         localMs: Long,
-        bitmapLookup: (String?) -> Bitmap?
+        bitmapLookup: (String?) -> Bitmap?,
+        lowDetail: Boolean
     ) {
         val timeSec = localMs / 1000f
         if (scene.mode == SceneMode.IMAGE_STORY) {
@@ -212,11 +223,11 @@ object SceneRenderer {
         // Motion graphics or fallback illustrated backdrop if no image picked yet
         drawGradientBase(canvas, w, h, scene.palette, timeSec)
         when (scene.motionTemplate) {
-            MotionTemplate.GRADIENT_PARTICLES -> drawBokehParticles(canvas, w, h, scale, scene.palette, timeSec)
-            MotionTemplate.NEON_GRID -> drawNeonGrid(canvas, w, h, scale, scene.palette, timeSec)
+            MotionTemplate.GRADIENT_PARTICLES -> drawBokehParticles(canvas, w, h, scale, scene.palette, timeSec, lowDetail)
+            MotionTemplate.NEON_GRID -> drawNeonGrid(canvas, w, h, scale, scene.palette, timeSec, lowDetail)
             MotionTemplate.KINETIC_TYPO -> drawKineticAccentBars(canvas, w, h, scale, scene.palette, progress, timeSec)
-            MotionTemplate.STARFIELD -> drawStarfield(canvas, w, h, scale, scene.palette, timeSec)
-            MotionTemplate.WAVE_ENERGY -> drawWaveEnergy(canvas, w, h, scale, scene.palette, timeSec)
+            MotionTemplate.STARFIELD -> drawStarfield(canvas, w, h, scale, scene.palette, timeSec, lowDetail)
+            MotionTemplate.WAVE_ENERGY -> drawWaveEnergy(canvas, w, h, scale, scene.palette, timeSec, lowDetail)
             MotionTemplate.QUIZ_COUNTDOWN -> drawQuizCountdown(canvas, w, h, scale, scene.palette, progress, timeSec)
         }
         drawVignette(canvas, w, h)
@@ -258,10 +269,13 @@ object SceneRenderer {
         bgPaint.shader = null
     }
 
-    private fun drawBokehParticles(canvas: Canvas, w: Float, h: Float, scale: Float, palette: AccentPalette, t: Float) {
+    private fun drawBokehParticles(
+        canvas: Canvas, w: Float, h: Float, scale: Float,
+        palette: AccentPalette, t: Float, lowDetail: Boolean = false
+    ) {
         val c1 = palette.primaryHex.toInt()
         val c2 = palette.secondaryHex.toInt()
-        for (i in 0 until 26) {
+        for (i in 0 until if (lowDetail) 12 else 26) {
             val seed = (i * 137.5f)
             val speed = 0.055f + (i % 5) * 0.018f
             val px = ((sin(seed) * 0.5f + 0.5f) + 0.05f * sin(t * 0.8f + i)) * w
@@ -275,7 +289,10 @@ object SceneRenderer {
         }
     }
 
-    private fun drawNeonGrid(canvas: Canvas, w: Float, h: Float, scale: Float, palette: AccentPalette, t: Float) {
+    private fun drawNeonGrid(
+        canvas: Canvas, w: Float, h: Float, scale: Float,
+        palette: AccentPalette, t: Float, lowDetail: Boolean = false
+    ) {
         val horizonY = h * 0.56f
         val primary = palette.primaryHex.toInt()
         val secondary = palette.secondaryHex.toInt()
@@ -314,7 +331,7 @@ object SceneRenderer {
         }
 
         // Scrolling horizontal lines
-        val rows = 12
+        val rows = if (lowDetail) 7 else 12
         for (i in 0 until rows) {
             val p = ((i.toFloat() / rows) + t * 0.45f) % 1f
             val y = horizonY + (p * p) * (h - horizonY)
@@ -364,11 +381,14 @@ object SceneRenderer {
         canvas.drawLine(right, by, right, by + bracket, strokePaint)
     }
 
-    private fun drawStarfield(canvas: Canvas, w: Float, h: Float, scale: Float, palette: AccentPalette, t: Float) {
+    private fun drawStarfield(
+        canvas: Canvas, w: Float, h: Float, scale: Float,
+        palette: AccentPalette, t: Float, lowDetail: Boolean = false
+    ) {
         val cx = w * 0.5f
         val cy = h * 0.44f
         val c1 = palette.primaryHex.toInt()
-        for (i in 0 until 75) {
+        for (i in 0 until if (lowDetail) 35 else 75) {
             val angle = (i * 2.39996f)
             val depth = ((t * 0.55f + i * 0.037f) % 1f)
             val dist = depth * depth * max(w, h) * 0.72f
@@ -386,11 +406,14 @@ object SceneRenderer {
         }
     }
 
-    private fun drawWaveEnergy(canvas: Canvas, w: Float, h: Float, scale: Float, palette: AccentPalette, t: Float) {
+    private fun drawWaveEnergy(
+        canvas: Canvas, w: Float, h: Float, scale: Float,
+        palette: AccentPalette, t: Float, lowDetail: Boolean = false
+    ) {
         val c1 = palette.primaryHex.toInt()
         val c2 = palette.secondaryHex.toInt()
 
-        for (layer in 0 until 5) {
+        for (layer in 0 until if (lowDetail) 3 else 5) {
             wavePath.reset()
             val baseY = h * (0.46f + layer * 0.065f)
             val amp = (28f + layer * 10f) * scale
@@ -631,17 +654,22 @@ object SceneRenderer {
         val words = raw.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return
 
-        val activeGlobalIndex = (progress * words.size).toInt().coerceIn(0, words.lastIndex)
+        // Typewriter mode progressively reveals words instead of fixed 4-word chunks.
+        val shownWords = if (project.subtitleTypewriter) {
+            val visible = (ceil(progress.toDouble() * words.size).toInt()).coerceIn(1, words.size)
+            words.subList(0, visible)
+        } else words
+        val activeGlobalIndex = (progress * words.size).toInt().coerceIn(0, shownWords.lastIndex)
         val chunkSize = 4
         val chunkIndex = activeGlobalIndex / chunkSize
-        val startIdx = chunkIndex * chunkSize
-        val endIdx = min(startIdx + chunkSize, words.size)
-        val chunkWords = words.subList(startIdx, endIdx)
-        val activeLocalIndex = activeGlobalIndex - startIdx
+        val startIdx = min(chunkIndex * chunkSize, shownWords.lastIndex)
+        val endIdx = min(startIdx + chunkSize, shownWords.size)
+        val chunkWords = shownWords.subList(startIdx, endIdx)
+        val activeLocalIndex = (activeGlobalIndex - startIdx).coerceIn(0, chunkWords.lastIndex)
 
         val fontSize = 38f * scale * project.subtitleScale.coerceIn(0.75f, 1.35f)
         textPaint.textSize = fontSize
-        textPaint.typeface = boldTypeface
+        textPaint.typeface = fontCache[project.subtitleFont] ?: boldTypeface
         textPaint.textAlign = Paint.Align.LEFT
 
         val maxLineW = w * 0.80f

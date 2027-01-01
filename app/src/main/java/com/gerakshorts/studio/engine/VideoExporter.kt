@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.gerakshorts.studio.data.ExportResolution
+import com.gerakshorts.studio.data.PreviewQuality
 import com.gerakshorts.studio.data.FreeImageFetcher
 import com.gerakshorts.studio.data.VideoProject
 import kotlinx.coroutines.Dispatchers
@@ -51,32 +52,56 @@ data class ExportResult(
  */
 object VideoExporter {
 
-    private const val FPS = 30
     private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
     private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
+    private const val MAX_CACHED_EXPORT_BITMAPS = 4
+
+    /** LRU bitmap cache with recycling so projects with many photos cannot exhaust heap. */
+    private class BoundedBitmapCache(
+        private val maxW: Int,
+        private val maxH: Int,
+        private val maxEntries: Int = MAX_CACHED_EXPORT_BITMAPS
+    ) : LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+            if (size <= maxEntries) return false
+            eldest?.value?.takeIf { !it.isRecycled }?.recycle()
+            return true
+        }
+
+        fun getOrLoad(path: String?): Bitmap? {
+            if (path.isNullOrBlank()) return null
+            val cached = get(path)
+            if (cached != null && !cached.isRecycled) return cached
+            val loaded = FreeImageFetcher.loadBitmap(path, maxW, maxH) ?: return null
+            put(path, loaded)
+            return loaded
+        }
+
+        fun recycleAll() {
+            values.forEach { if (!it.isRecycled) it.recycle() }
+            clear()
+        }
+    }
 
     suspend fun exportToGallery(
         context: Context,
         project: VideoProject,
         resolution: ExportResolution,
         includeAudio: Boolean,
+        fps: Int = project.exportFps.value,
+        bitrateScale: Float = project.exportBitrateScale,
         onProgress: (ExportProgress) -> Unit
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val workDir = File(context.cacheDir, "export_${System.currentTimeMillis()}").apply { mkdirs() }
         val videoFile = File(workDir, "temp_video.mp4")
         val audioFile = File(workDir, "temp_audio.m4a")
         val mergedFile = File(workDir, "final.mp4")
+        val safeFps = fps.coerceIn(12, 60)
+        val safeBitrate = (resolution.bitrate * bitrateScale.coerceIn(0.5f, 1.5f)).roundToInt()
 
-        val bitmapCache = mutableMapOf<String, Bitmap>()
+        val bitmapCache = BoundedBitmapCache(resolution.width.coerceAtMost(1080), resolution.height.coerceAtMost(1920))
         try {
             require(project.scenes.isNotEmpty()) { "Tambahkan minimal 1 adegan sebelum ekspor." }
-
-            // Preload any scene images once for fast rendering
-            project.scenes.mapNotNull { it.imagePath }.distinct().forEach { path ->
-                FreeImageFetcher.loadBitmap(path, resolution.width, resolution.height)?.let { bmp ->
-                    bitmapCache[path] = bmp
-                }
-            }
 
             // Step 1: Build mixed audio timeline (custom MP3/Speechma + TTS fallback + BGM)
             val exportJob = coroutineContext[Job]
@@ -100,18 +125,31 @@ object VideoExporter {
                     coroutineContext.ensureActive()
                     val path = scene.audioPath ?: return@forEachIndexed
                     onProgress(ExportProgress(0.04f, "Memuat audio adegan ${idx + 1}/${bounds.size}…"))
-                    val pcm = AudioImportHelper.decodeToMonoPcm(path, sampleRate, checkCancelled)
-                    if (pcm != null && pcm.isNotEmpty()) {
-                        scenesWithCustomAudio.add(scene.id)
-                        hasAnyAudio = true
-                        val startSample = ((startMs / 1000.0) * sampleRate).toInt().coerceIn(0, totalSamples)
-                        val endSample = ((endMs / 1000.0) * sampleRate).toInt().coerceIn(startSample, totalSamples)
-                        val count = minOf(pcm.size, endSample - startSample)
-                        for (i in 0 until count) {
-                            val dst = startSample + i
-                            val sum = mixedVoice[dst].toInt() + pcm[i].toInt()
-                            mixedVoice[dst] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                            hasVoiceAt[dst] = true
+                    val decoded = AudioImportHelper.decodeToMonoPcm(path, sampleRate, checkCancelled)
+                    if (decoded != null && decoded.isNotEmpty()) {
+                        val trimFrom = ((scene.audioTrimStartMs.coerceAtLeast(0L) / 1000.0) * sampleRate)
+                            .toInt().coerceIn(0, decoded.size)
+                        val trimTo = if (scene.audioTrimEndMs > scene.audioTrimStartMs) {
+                            ((scene.audioTrimEndMs / 1000.0) * sampleRate).toInt()
+                                .coerceIn(trimFrom, decoded.size)
+                        } else decoded.size
+                        val pcm = if (trimFrom == 0 && trimTo == decoded.size) {
+                            decoded
+                        } else {
+                            decoded.copyOfRange(trimFrom, trimTo)
+                        }
+                        if (pcm.isNotEmpty()) {
+                            scenesWithCustomAudio.add(scene.id)
+                            hasAnyAudio = true
+                            val startSample = ((startMs / 1000.0) * sampleRate).toInt().coerceIn(0, totalSamples)
+                            val endSample = ((endMs / 1000.0) * sampleRate).toInt().coerceIn(startSample, totalSamples)
+                            val count = minOf(pcm.size, endSample - startSample)
+                            for (i in 0 until count) {
+                                val dst = startSample + i
+                                val sum = mixedVoice[dst].toInt() + pcm[i].toInt()
+                                mixedVoice[dst] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                hasVoiceAt[dst] = true
+                            }
                         }
                     }
                 }
@@ -149,8 +187,19 @@ object VideoExporter {
                     if (bgmPcm != null && bgmPcm.isNotEmpty()) {
                         hasAnyAudio = true
                         val baseVol = project.bgmVolume.coerceIn(0f, 1f)
+                        val fadeInSec = project.bgmFadeInMs.coerceAtLeast(0L) / 1000.0
+                        val fadeOutSec = project.bgmFadeOutMs.coerceAtLeast(0L) / 1000.0
+                        val totalSec = totalSamples.toDouble() / sampleRate
                         for (i in 0 until totalSamples) {
-                            val vol = if (hasVoiceAt[i]) baseVol * 0.65f else baseVol
+                            val tSec = i.toDouble() / sampleRate
+                            var fade = 1f
+                            if (fadeInSec > 0.0 && tSec < fadeInSec) {
+                                fade = (tSec / fadeInSec).toFloat().coerceIn(0f, 1f)
+                            }
+                            if (fadeOutSec > 0.0 && (totalSec - tSec) < fadeOutSec) {
+                                fade = minOf(fade, ((totalSec - tSec) / fadeOutSec).toFloat().coerceIn(0f, 1f))
+                            }
+                            val vol = baseVol * fade * (if (hasVoiceAt[i]) 0.65f else 1f)
                             val bgSample = (bgmPcm[i % bgmPcm.size] * vol).toInt()
                             val sum = mixedVoice[i].toInt() + bgSample
                             mixedVoice[i] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
@@ -183,6 +232,8 @@ object VideoExporter {
                 resolution = resolution,
                 outputFile = videoFile,
                 bitmapCache = bitmapCache,
+                fps = safeFps,
+                bitrate = safeBitrate,
                 onFrameProgress = { done, total ->
                     val ratio = done.toFloat() / total.coerceAtLeast(1)
                     onProgress(
@@ -222,8 +273,7 @@ object VideoExporter {
         } catch (e: Throwable) {
             Result.failure(e)
         } finally {
-            bitmapCache.values.forEach { if (!it.isRecycled) it.recycle() }
-            bitmapCache.clear()
+            bitmapCache.recycleAll()
             workDir.deleteRecursively()
         }
     }
@@ -232,21 +282,23 @@ object VideoExporter {
         project: VideoProject,
         resolution: ExportResolution,
         outputFile: File,
-        bitmapCache: Map<String, Bitmap>,
+        bitmapCache: BoundedBitmapCache,
+        fps: Int,
+        bitrate: Int,
         onFrameProgress: (Int, Int) -> Unit
     ) {
         val width = resolution.width
         val height = resolution.height
         val totalDurationMs = project.totalDurationMs.coerceAtLeast(1000L)
-        val totalFrames = ((totalDurationMs * FPS) / 1000L).toInt().coerceAtLeast(FPS)
+        val totalFrames = ((totalDurationMs * fps) / 1000L).toInt().coerceAtLeast(fps)
 
         val format = MediaFormat.createVideoFormat(VIDEO_MIME, width, height).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
             )
-            setInteger(MediaFormat.KEY_BIT_RATE, resolution.bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
 
@@ -279,12 +331,16 @@ object VideoExporter {
                                 inputIdx,
                                 0,
                                 0,
-                                (frameIndex * 1_000_000L) / FPS,
+                                (frameIndex * 1_000_000L) / fps,
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM
                             )
                             inputDone = true
                         } else {
-                            val timeMs = (frameIndex * 1000L) / FPS
+                            val timeMs = (frameIndex * 1000L) / fps
+                            val sceneIdx = project.sceneBounds().indexOfFirst { (_, s, e) -> timeMs in s until e }
+                                .let { if (it == -1) project.scenes.lastIndex else it }
+                            val sceneImage = project.scenes.getOrNull(sceneIdx)?.imagePath
+                            bitmapCache.getOrLoad(sceneImage)
                             SceneRenderer.renderFrame(
                                 canvas = canvas,
                                 width = width,
@@ -292,7 +348,8 @@ object VideoExporter {
                                 project = project,
                                 timeMs = timeMs,
                                 bitmapLookup = { path -> path?.let { bitmapCache[it] } },
-                                showSafeZone = false
+                                showSafeZone = false,
+                                quality = PreviewQuality.HIGH
                             )
                             bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
@@ -304,7 +361,7 @@ object VideoExporter {
                                 image.close()
                             }
                             val size = width * height * 3 / 2
-                            val ptsUs = (frameIndex * 1_000_000L) / FPS
+                            val ptsUs = (frameIndex * 1_000_000L) / fps
                             encoder.queueInputBuffer(inputIdx, 0, size, ptsUs, 0)
 
                             frameIndex++
@@ -594,6 +651,68 @@ object VideoExporter {
             if (mime.startsWith(mimePrefix)) return i
         }
         return -1
+    }
+
+    /** Renders the project's chosen cover frame to a JPEG in Pictures/GerakShorts. */
+    suspend fun exportCoverImage(
+        context: Context,
+        project: VideoProject,
+        resolution: ExportResolution
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(project.scenes.isNotEmpty()) { "Tambahkan minimal 1 adegan terlebih dahulu." }
+            val width = resolution.width
+            val height = resolution.height
+            val cache = BoundedBitmapCache(width, height)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            try {
+                val timeMs = project.coverTimeMs.coerceIn(0L, project.totalDurationMs.coerceAtLeast(1L) - 1L)
+                val sceneIdx = project.sceneBounds().indexOfFirst { (_, s, e) -> timeMs in s until e }
+                    .let { if (it == -1) project.scenes.lastIndex else it }
+                cache.getOrLoad(project.scenes.getOrNull(sceneIdx)?.imagePath)
+                SceneRenderer.renderFrame(
+                    canvas = Canvas(bitmap),
+                    width = width,
+                    height = height,
+                    project = project,
+                    timeMs = timeMs,
+                    bitmapLookup = { path -> path?.let { cache[it] } },
+                    showSafeZone = false,
+                    quality = PreviewQuality.HIGH
+                )
+                val name = "GerakShorts_Cover_${System.currentTimeMillis()}.jpg"
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/GerakShorts")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Gagal membuat file gambar sampul di Galeri.")
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        require(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                            "Gagal menyimpan gambar sampul."
+                        }
+                    } ?: error("Gagal membuka tujuan sampul.")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                    }
+                    uri
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+            } finally {
+                bitmap.recycle()
+                cache.recycleAll()
+            }
+        }
     }
 
     private fun saveFileToMovies(
