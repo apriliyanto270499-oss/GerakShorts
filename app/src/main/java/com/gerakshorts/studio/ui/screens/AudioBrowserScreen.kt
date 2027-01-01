@@ -77,22 +77,38 @@ import com.gerakshorts.studio.ui.theme.StudioCyan
 import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicReference
 
 private const val SPEECHMA_URL = "https://speechma.com"
+private const val SPEECHMA_HOST = "speechma.com"
+
+private fun isAllowedBridgeUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == SPEECHMA_HOST || host.endsWith(".$SPEECHMA_HOST")
+}
 
 private class BlobDownloadBridge(
+    private val currentUrlRef: AtomicReference<String>,
     private val onBlobData: (dataUrl: String, fileName: String) -> Unit,
     private val onBlobError: (String) -> Unit
 ) {
     @JavascriptInterface
     fun onBlobDownloaded(dataUrl: String, fileName: String) {
+        if (!isAllowedBridgeUrl(currentUrlRef.get())) {
+            onBlobError("Sumber unduhan tidak diizinkan")
+            return
+        }
         onBlobData(dataUrl, fileName)
     }
 
     @JavascriptInterface
     fun onDownloadFailed(message: String) {
+        if (!isAllowedBridgeUrl(currentUrlRef.get())) return
         onBlobError(message)
     }
 }
@@ -115,8 +131,10 @@ fun AudioBrowserScreen(
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var currentUrl by remember { mutableStateOf(SPEECHMA_URL) }
+    val currentUrlRef = remember { AtomicReference(SPEECHMA_URL) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isSavingDownload by remember { mutableStateOf(false) }
+    var blobTimeoutJob by remember { mutableStateOf<Job?>(null) }
     var downloadedAudio by remember { mutableStateOf<ImportedAudio?>(null) }
     var autoFitDuration by remember { mutableStateOf(!isForBgm) }
 
@@ -126,7 +144,8 @@ fun AudioBrowserScreen(
         if (uri != null) {
             scope.launch {
                 isSavingDownload = true
-                val res = AudioImportHelper.importFromUri(context, uri, "mp3")
+                val ext = AudioImportHelper.resolveExtension(context, uri)
+                val res = AudioImportHelper.importFromUri(context, uri, ext)
                 isSavingDownload = false
                 res.onSuccess { audio ->
                     downloadedAudio = audio
@@ -148,6 +167,8 @@ fun AudioBrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            blobTimeoutJob?.cancel()
+            blobTimeoutJob = null
             webViewRef?.apply {
                 stopLoading()
                 removeJavascriptInterface("GerakShortsBlobBridge")
@@ -320,7 +341,6 @@ fun AudioBrowserScreen(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
-                                databaseEnabled = true
                                 useWideViewPort = true
                                 loadWithOverviewMode = true
                                 setSupportZoom(true)
@@ -331,8 +351,10 @@ fun AudioBrowserScreen(
 
                             addJavascriptInterface(
                                 BlobDownloadBridge(
+                                    currentUrlRef = currentUrlRef,
                                     onBlobData = { dataUrl, fileName ->
                                         scope.launch {
+                                            blobTimeoutJob?.cancel()
                                             isSavingDownload = true
                                             val res = AudioImportHelper.saveFromDataUrl(
                                                 context = ctx,
@@ -349,6 +371,7 @@ fun AudioBrowserScreen(
                                     },
                                     onBlobError = { errMsg ->
                                         scope.launch {
+                                            blobTimeoutJob?.cancel()
                                             isSavingDownload = false
                                             onShowMessage("Unduhan gagal: $errMsg. Coba Buka di Chrome lalu Import MP3.")
                                         }
@@ -380,8 +403,18 @@ fun AudioBrowserScreen(
                                     }
                                 }
 
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                    if (!url.isNullOrBlank()) {
+                                        currentUrl = url
+                                        currentUrlRef.set(url)
+                                    }
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank()) currentUrl = url
+                                    if (!url.isNullOrBlank()) {
+                                        currentUrl = url
+                                        currentUrlRef.set(url)
+                                    }
                                 }
                             }
 
@@ -401,26 +434,42 @@ fun AudioBrowserScreen(
                                     }
 
                                     url.startsWith("blob:", ignoreCase = true) -> {
+                                        if (!isAllowedBridgeUrl(currentUrlRef.get())) {
+                                            onShowMessage("Unduhan blob hanya didukung dari speechma.com. Gunakan ikon Pilih Audio.")
+                                            return@setDownloadListener
+                                        }
                                         isSavingDownload = true
+                                        blobTimeoutJob?.cancel()
+                                        blobTimeoutJob = scope.launch {
+                                            delay(30_000L)
+                                            if (isSavingDownload) {
+                                                isSavingDownload = false
+                                                onShowMessage("Unduhan audio terlalu lama. Coba Buka di Chrome lalu Pilih Audio.")
+                                            }
+                                        }
                                         val safeUrl = JSONObject.quote(url)
                                         val safeName = JSONObject.quote(guessedName)
                                         val js = """
                                             (function(){
-                                              fetch($safeUrl)
-                                                .then(function(r){ return r.blob(); })
-                                                .then(function(b){
-                                                  var reader = new FileReader();
-                                                  reader.onloadend = function(){
-                                                    GerakShortsBlobBridge.onBlobDownloaded(reader.result, $safeName);
-                                                  };
-                                                  reader.onerror = function(){
-                                                    GerakShortsBlobBridge.onDownloadFailed('Gagal membaca blob audio');
-                                                  };
-                                                  reader.readAsDataURL(b);
-                                                })
-                                                .catch(function(e){
-                                                  GerakShortsBlobBridge.onDownloadFailed(String(e));
-                                                });
+                                              try {
+                                                fetch($safeUrl)
+                                                  .then(function(r){ return r.blob(); })
+                                                  .then(function(b){
+                                                    var reader = new FileReader();
+                                                    reader.onloadend = function(){
+                                                      GerakShortsBlobBridge.onBlobDownloaded(reader.result, $safeName);
+                                                    };
+                                                    reader.onerror = function(){
+                                                      GerakShortsBlobBridge.onDownloadFailed('Gagal membaca blob audio');
+                                                    };
+                                                    reader.readAsDataURL(b);
+                                                  })
+                                                  .catch(function(e){
+                                                    GerakShortsBlobBridge.onDownloadFailed(String(e));
+                                                  });
+                                              } catch (e) {
+                                                GerakShortsBlobBridge.onDownloadFailed(String(e));
+                                              }
                                             })();
                                         """.trimIndent()
                                         evaluateJavascript(js, null)

@@ -8,6 +8,7 @@ import com.gerakshorts.studio.data.VideoProject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -36,10 +37,10 @@ object TtsAudioSynthesizer {
         }
         if (!hasText) return@withContext null
 
-        val tts = initTts(context) ?: return@withContext null
+        val tts = withTimeoutOrNull(10_000L) { initTts(context) } ?: return@withContext null
         val tempDir = File(context.cacheDir, "tts_tmp").apply { mkdirs() }
         try {
-            val idLocale = Locale("id", "ID")
+            val idLocale = Locale.forLanguageTag("id-ID")
             val langResult = tts.setLanguage(idLocale)
             if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
                 tts.setLanguage(Locale.getDefault())
@@ -60,7 +61,7 @@ object TtsAudioSynthesizer {
                 onStatus("Menyiapkan suara TTS adegan ${index + 1}/${bounds.size}…")
 
                 val wavFile = File(tempDir, "scene_${index}_${UUID.randomUUID()}.wav")
-                val ok = synthesizeToFile(tts, text, wavFile)
+                val ok = withTimeoutOrNull(20_000L) { synthesizeToFile(tts, text, wavFile) } ?: false
                 if (ok && wavFile.exists() && wavFile.length() > 44L) {
                     val decoded = decodeWavToMonoPcm(wavFile, TARGET_SAMPLE_RATE)
                     if (decoded != null && decoded.isNotEmpty()) {
@@ -151,6 +152,7 @@ object TtsAudioSynthesizer {
         if (riff != "RIFF" || wave != "WAVE") return null
 
         var offset = 12
+        var audioFormat = 1
         var channels = 1
         var sampleRate = targetRate
         var bitsPerSample = 16
@@ -166,6 +168,7 @@ object TtsAudioSynthesizer {
             when (chunkId) {
                 "fmt " -> {
                     if (chunkSize >= 16) {
+                        audioFormat = buf.getShort(chunkDataStart).toInt() and 0xFFFF
                         channels = buf.getShort(chunkDataStart + 2).toInt().coerceAtLeast(1)
                         sampleRate = buf.getInt(chunkDataStart + 4).coerceAtLeast(8000)
                         bitsPerSample = buf.getShort(chunkDataStart + 14).toInt()
@@ -180,9 +183,12 @@ object TtsAudioSynthesizer {
             offset = chunkDataStart + chunkSize + (chunkSize and 1)
         }
 
-        if (dataStart < 0 || bitsPerSample != 16 || dataSize <= 0) return null
+        val isPcm16 = audioFormat == 1 && bitsPerSample == 16
+        val isFloat32 = audioFormat == 3 && bitsPerSample == 32
+        if (dataStart < 0 || (!isPcm16 && !isFloat32) || dataSize <= 0) return null
 
-        val frameSize = channels * 2
+        val bytesPerSample = bitsPerSample / 8
+        val frameSize = channels * bytesPerSample
         val frameCount = dataSize / frameSize
         if (frameCount <= 0) return null
 
@@ -191,9 +197,15 @@ object TtsAudioSynthesizer {
             val pos = dataStart + i * frameSize
             var sum = 0
             for (ch in 0 until channels) {
-                sum += buf.getShort(pos + ch * 2).toInt()
+                val sampleOffset = pos + ch * bytesPerSample
+                val sample = if (isFloat32) {
+                    (buf.getFloat(sampleOffset).coerceIn(-1f, 1f) * Short.MAX_VALUE).roundToInt()
+                } else {
+                    buf.getShort(sampleOffset).toInt()
+                }
+                sum += sample
             }
-            mono[i] = (sum / channels).toShort()
+            mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
 
         if (sampleRate == targetRate) return mono

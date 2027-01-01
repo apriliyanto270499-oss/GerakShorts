@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,11 +21,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -43,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,13 +58,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gerakshorts.studio.data.AiProvider
+import com.gerakshorts.studio.data.AiScriptGenerator
 import com.gerakshorts.studio.data.AppSettings
 import com.gerakshorts.studio.ui.theme.StudioBg
 import com.gerakshorts.studio.ui.theme.StudioBorder
 import com.gerakshorts.studio.ui.theme.StudioCyan
 import com.gerakshorts.studio.ui.theme.StudioGreen
+import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,6 +79,18 @@ fun SettingsScreen(
     var draft by remember(settings) { mutableStateOf(settings) }
     var showGeminiKey by remember { mutableStateOf(false) }
     var showGroqKey by remember { mutableStateOf(false) }
+
+    var geminiTesting by remember { mutableStateOf(false) }
+    var geminiTestStatus by remember { mutableStateOf<String?>(null) }
+    var geminiTestOk by remember { mutableStateOf(false) }
+    var geminiModels by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    var groqTesting by remember { mutableStateOf(false) }
+    var groqTestStatus by remember { mutableStateOf<String?>(null) }
+    var groqTestOk by remember { mutableStateOf(false) }
+    var groqModels by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -125,7 +144,10 @@ fun SettingsScreen(
                 isActive = draft.aiProvider == AiProvider.GEMINI,
                 hasKey = draft.geminiApiKey.isNotBlank(),
                 keyValue = draft.geminiApiKey,
-                onKeyChange = { draft = draft.copy(geminiApiKey = it) },
+                onKeyChange = {
+                    draft = draft.copy(geminiApiKey = it)
+                    geminiTestStatus = null
+                },
                 keyLabel = "Gemini API Key",
                 keyPlaceholder = "Tempel key Gemini (AIza...)",
                 keyVisible = showGeminiKey,
@@ -133,15 +155,43 @@ fun SettingsScreen(
                 onPaste = {
                     clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
                         draft = draft.copy(geminiApiKey = it)
+                        geminiTestStatus = null
                     }
                 },
                 helpText = "Gratis. Login akun Google → klik \"Create API key\" → salin key.",
-                getKeyLabel = "Dapatkan Key Gemini",
+                getKeyLabel = "Dapatkan Key",
                 onGetKey = { openUrl("https://aistudio.google.com/app/apikey") },
+                isTesting = geminiTesting,
+                testStatus = geminiTestStatus,
+                testOk = geminiTestOk,
+                onTestKey = {
+                    scope.launch {
+                        geminiTesting = true
+                        geminiTestStatus = null
+                        val res = AiScriptGenerator.fetchAvailableModels(AiProvider.GEMINI, draft.geminiApiKey)
+                        geminiTesting = false
+                        res.onSuccess { list ->
+                            geminiModels = list.take(8)
+                            geminiTestOk = true
+                            val current = draft.geminiModel.trim().removePrefix("models/")
+                            if (current !in list && list.isNotEmpty()) {
+                                draft = draft.copy(geminiModel = list.first())
+                                geminiTestStatus = "Key valid! Model diubah otomatis ke ${list.first()}."
+                            } else {
+                                geminiTestStatus = "Key valid! ${list.size} model tersedia."
+                            }
+                        }.onFailure { err ->
+                            geminiTestOk = false
+                            geminiModels = emptyList()
+                            geminiTestStatus = err.message ?: "Gagal memeriksa API key."
+                        }
+                    }
+                },
+                availableModels = geminiModels,
                 modelValue = draft.geminiModel,
                 onModelChange = { draft = draft.copy(geminiModel = it) },
                 modelLabel = "Model Gemini",
-                modelHint = "Contoh: gemini-2.5-flash"
+                modelHint = "Contoh: gemini-3.5-flash-lite"
             )
 
             ApiKeySection(
@@ -149,7 +199,10 @@ fun SettingsScreen(
                 isActive = draft.aiProvider == AiProvider.GROQ,
                 hasKey = draft.groqApiKey.isNotBlank(),
                 keyValue = draft.groqApiKey,
-                onKeyChange = { draft = draft.copy(groqApiKey = it) },
+                onKeyChange = {
+                    draft = draft.copy(groqApiKey = it)
+                    groqTestStatus = null
+                },
                 keyLabel = "Groq API Key",
                 keyPlaceholder = "Tempel key Groq (gsk_...)",
                 keyVisible = showGroqKey,
@@ -157,11 +210,39 @@ fun SettingsScreen(
                 onPaste = {
                     clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
                         draft = draft.copy(groqApiKey = it)
+                        groqTestStatus = null
                     }
                 },
                 helpText = "Gratis & cepat. Buat akun → API Keys → Create API Key → salin.",
-                getKeyLabel = "Dapatkan Key Groq",
+                getKeyLabel = "Dapatkan Key",
                 onGetKey = { openUrl("https://console.groq.com/keys") },
+                isTesting = groqTesting,
+                testStatus = groqTestStatus,
+                testOk = groqTestOk,
+                onTestKey = {
+                    scope.launch {
+                        groqTesting = true
+                        groqTestStatus = null
+                        val res = AiScriptGenerator.fetchAvailableModels(AiProvider.GROQ, draft.groqApiKey)
+                        groqTesting = false
+                        res.onSuccess { list ->
+                            groqModels = list.take(8)
+                            groqTestOk = true
+                            val current = draft.groqModel.trim()
+                            if (current !in list && list.isNotEmpty()) {
+                                draft = draft.copy(groqModel = list.first())
+                                groqTestStatus = "Key valid! Model diubah otomatis ke ${list.first()}."
+                            } else {
+                                groqTestStatus = "Key valid! ${list.size} model tersedia."
+                            }
+                        }.onFailure { err ->
+                            groqTestOk = false
+                            groqModels = emptyList()
+                            groqTestStatus = err.message ?: "Gagal memeriksa API key."
+                        }
+                    }
+                },
+                availableModels = groqModels,
                 modelValue = draft.groqModel,
                 onModelChange = { draft = draft.copy(groqModel = it) },
                 modelLabel = "Model Groq",
@@ -205,7 +286,7 @@ fun SettingsScreen(
                         draft.copy(
                             geminiApiKey = draft.geminiApiKey.trim(),
                             groqApiKey = draft.groqApiKey.trim(),
-                            geminiModel = draft.geminiModel.trim().ifBlank { AiProvider.GEMINI.defaultModel },
+                            geminiModel = draft.geminiModel.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel },
                             groqModel = draft.groqModel.trim().ifBlank { AiProvider.GROQ.defaultModel }
                         )
                     )
@@ -237,6 +318,11 @@ private fun ApiKeySection(
     helpText: String,
     getKeyLabel: String,
     onGetKey: () -> Unit,
+    isTesting: Boolean,
+    testStatus: String?,
+    testOk: Boolean,
+    onTestKey: () -> Unit,
+    availableModels: List<String>,
     modelValue: String,
     onModelChange: (String) -> Unit,
     modelLabel: String,
@@ -288,13 +374,43 @@ private fun ApiKeySection(
 
         Text(helpText, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
 
-        OutlinedButton(
-            onClick = onGetKey,
-            shape = RoundedCornerShape(10.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(getKeyLabel)
+            OutlinedButton(
+                onClick = onGetKey,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(getKeyLabel, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onTestKey,
+                enabled = hasKey && !isTesting,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Mengecek…", maxLines = 1)
+                } else {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Tes Key", maxLines = 1)
+                }
+            }
+        }
+
+        if (!testStatus.isNullOrBlank()) {
+            Text(
+                text = testStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (testOk) StudioGreen else StudioRed
+            )
         }
 
         OutlinedTextField(
@@ -329,8 +445,23 @@ private fun ApiKeySection(
             label = { Text(modelLabel) },
             placeholder = { Text(modelHint) },
             singleLine = true,
-            supportingText = { Text("Bisa dibiarkan default.") },
+            supportingText = { Text("Tekan \"Tes Key\" untuk memilih model aktif secara otomatis.") },
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (availableModels.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                availableModels.forEach { m ->
+                    FilterChip(
+                        selected = modelValue.trim().removePrefix("models/") == m,
+                        onClick = { onModelChange(m) },
+                        label = { Text(m) }
+                    )
+                }
+            }
+        }
     }
 }

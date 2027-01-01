@@ -1,13 +1,16 @@
 package com.gerakshorts.studio.engine
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -15,6 +18,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -151,10 +155,38 @@ object AudioImportHelper {
         }
     }
 
+    fun resolveExtension(context: Context, uri: Uri, fallback: String = "mp3"): String {
+        val fromName = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.substringAfterLast('.', "") else null
+            }
+        }.getOrNull()
+        if (!fromName.isNullOrBlank()) {
+            val clean = fromName.lowercase().replace(Regex("[^a-z0-9]"), "")
+            if (clean in SUPPORTED_EXTS) return clean
+        }
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val fromMime = when (mime?.lowercase()) {
+            "audio/mpeg", "audio/mp3" -> "mp3"
+            "audio/mp4", "audio/x-m4a", "audio/m4a" -> "m4a"
+            "audio/aac", "audio/x-aac" -> "aac"
+            "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+            "audio/ogg", "application/ogg" -> "ogg"
+            "audio/flac", "audio/x-flac" -> "flac"
+            "audio/opus" -> "opus"
+            else -> mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        }
+        return sanitizeExt(fromMime ?: fallback)
+    }
+
     /**
      * Decodes MP3, M4A/AAC, OGG, WAV, or FLAC into mono 16-bit PCM resampled to targetSampleRate.
      */
-    fun decodeToMonoPcm(path: String, targetSampleRate: Int = TARGET_SAMPLE_RATE): ShortArray? {
+    fun decodeToMonoPcm(
+        path: String,
+        targetSampleRate: Int = TARGET_SAMPLE_RATE,
+        isCancelled: () -> Boolean = { false }
+    ): ShortArray? {
         val file = File(path)
         if (!file.exists() || file.length() == 0L) return null
 
@@ -178,6 +210,11 @@ object AudioImportHelper {
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
             var srcSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            var pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
 
             extractor.selectTrack(audioTrack)
             decoder = MediaCodec.createDecoderByType(mime)
@@ -188,8 +225,10 @@ object AudioImportHelper {
             val pcmOut = ByteArrayOutputStream()
             var inputDone = false
             var outputDone = false
+            var stallCount = 0
 
-            while (!outputDone) {
+            while (!outputDone && !isCancelled()) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIdx = decoder.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
@@ -207,6 +246,7 @@ object AudioImportHelper {
                                 )
                                 extractor.advance()
                             }
+                            madeProgress = true
                         }
                     }
                 }
@@ -221,6 +261,10 @@ object AudioImportHelper {
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                         }
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                        madeProgress = true
                     }
 
                     outIdx >= 0 -> {
@@ -236,26 +280,50 @@ object AudioImportHelper {
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputDone = true
                         }
+                        madeProgress = true
                     }
+                }
+
+                if (madeProgress) {
+                    stallCount = 0
+                } else {
+                    stallCount++
+                    if (stallCount > 400) break // ~4s-8s stall guard against corrupt streams
                 }
             }
 
-            val rawBytes = pcmOut.toByteArray()
-            if (rawBytes.size < 2) return null
+            if (isCancelled()) return null
 
-            val frameSize = channels * 2
+            val rawBytes = pcmOut.toByteArray()
+            val bytesPerSample = when (pcmEncoding) {
+                AudioFormat.ENCODING_PCM_FLOAT -> 4
+                AudioFormat.ENCODING_PCM_8BIT -> 1
+                else -> 2
+            }
+            val frameSize = channels * bytesPerSample
+            if (rawBytes.size < frameSize) return null
             val frameCount = rawBytes.size / frameSize
             if (frameCount <= 0) return null
 
-            val bb = java.nio.ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val bb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
             val mono = ShortArray(frameCount)
             for (i in 0 until frameCount) {
                 val pos = i * frameSize
                 var sum = 0
                 for (ch in 0 until channels) {
-                    sum += bb.getShort(pos + ch * 2).toInt()
+                    val sampleOffset = pos + ch * bytesPerSample
+                    val sample = when (pcmEncoding) {
+                        AudioFormat.ENCODING_PCM_FLOAT -> {
+                            (bb.getFloat(sampleOffset).coerceIn(-1f, 1f) * Short.MAX_VALUE).roundToInt()
+                        }
+                        AudioFormat.ENCODING_PCM_8BIT -> {
+                            ((bb.get(sampleOffset).toInt() and 0xFF) - 128) shl 8
+                        }
+                        else -> bb.getShort(sampleOffset).toInt()
+                    }
+                    sum += sample
                 }
-                mono[i] = (sum / channels).toShort()
+                mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
 
             resampleMono(mono, srcSampleRate, targetSampleRate)
@@ -284,11 +352,10 @@ object AudioImportHelper {
         return out
     }
 
+    private val SUPPORTED_EXTS = setOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus")
+
     private fun sanitizeExt(raw: String): String {
         val clean = raw.lowercase().replace(Regex("[^a-z0-9]"), "")
-        return when (clean) {
-            "mp3", "m4a", "aac", "wav", "ogg", "flac", "opus" -> clean
-            else -> "mp3"
-        }
+        return if (clean in SUPPORTED_EXTS) clean else "mp3"
     }
 }

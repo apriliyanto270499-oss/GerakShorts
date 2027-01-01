@@ -96,6 +96,9 @@ import com.gerakshorts.studio.ui.theme.StudioGreen
 import com.gerakshorts.studio.ui.theme.StudioRed
 import com.gerakshorts.studio.ui.theme.StudioSurface
 import com.gerakshorts.studio.ui.theme.StudioTextSecondary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -126,6 +129,7 @@ fun EditorScreen(
     onTestVoice: (String, Float) -> Unit
 ) {
     var currentTimeMs by remember(project.id) { mutableLongStateOf(0L) }
+    var loopEpoch by remember(project.id) { mutableIntStateOf(0) }
     var isPlaying by remember(project.id) { mutableStateOf(true) }
     var isMuted by remember { mutableStateOf(false) }
     var showSafeZone by remember { mutableStateOf(false) }
@@ -176,7 +180,13 @@ fun EditorScreen(
             withFrameNanos { frameNanos ->
                 if (lastNanos != 0L) {
                     val deltaMs = ((frameNanos - lastNanos) / 1_000_000L).coerceIn(0L, 120L)
-                    currentTimeMs = (currentTimeMs + deltaMs) % totalMs
+                    val next = currentTimeMs + deltaMs
+                    if (next >= totalMs) {
+                        currentTimeMs = next % totalMs
+                        loopEpoch++
+                    } else {
+                        currentTimeMs = next
+                    }
                 }
                 lastNanos = frameNanos
             }
@@ -192,7 +202,7 @@ fun EditorScreen(
     val activeAudioPath = activeScene?.audioPath
     val activeNarration = activeScene?.narration.orEmpty()
 
-    // Load/switch active scene audio MP3
+    // Load/switch active scene audio off the main thread
     LaunchedEffect(activeAudioPath) {
         if (loadedSceneAudioPath == activeAudioPath) return@LaunchedEffect
         runCatching {
@@ -203,21 +213,42 @@ fun EditorScreen(
         loadedSceneAudioPath = activeAudioPath
 
         if (!activeAudioPath.isNullOrBlank()) {
-            val mp = runCatching {
-                MediaPlayer().apply {
-                    setDataSource(activeAudioPath)
-                    prepare()
-                }
-            }.getOrNull()
+            val mp = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaPlayer().apply {
+                        setDataSource(activeAudioPath)
+                        prepare()
+                    }
+                }.getOrNull()
+            }
+            if (!isActive) {
+                runCatching { mp?.release() }
+                return@LaunchedEffect
+            }
             scenePlayer = mp
             if (mp != null) {
                 runCatching {
                     val targetPos = activeSceneLocalMs.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))
                     mp.seekTo(targetPos)
+                    mp.setVolume(if (isMuted) 0f else 1f, if (isMuted) 0f else 1f)
                     if (effectivePlaying && !isMuted && targetPos < mp.duration - 50) {
                         mp.start()
                     }
                 }
+            }
+        }
+    }
+
+    // Restart audio cleanly on timeline loop or consecutive scenes sharing the same audioPath
+    LaunchedEffect(activeSceneIndex, loopEpoch, activeAudioPath, scenePlayer) {
+        val mp = scenePlayer ?: return@LaunchedEffect
+        if (loadedSceneAudioPath != activeAudioPath) return@LaunchedEffect
+        if (!effectivePlaying || isMuted) return@LaunchedEffect
+        runCatching {
+            val targetPos = activeSceneLocalMs.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))
+            if (abs(mp.currentPosition - targetPos) > 250 || (!mp.isPlaying && targetPos < mp.duration - 80)) {
+                mp.seekTo(targetPos)
+                if (targetPos < mp.duration - 80) mp.start()
             }
         }
     }
@@ -239,7 +270,7 @@ fun EditorScreen(
         }
     }
 
-    // Load/switch looped BGM
+    // Load/switch looped BGM off the main thread
     LaunchedEffect(project.bgmPath) {
         if (loadedBgmPath == project.bgmPath) return@LaunchedEffect
         runCatching {
@@ -251,16 +282,28 @@ fun EditorScreen(
 
         val path = project.bgmPath
         if (!path.isNullOrBlank()) {
-            val mp = runCatching {
-                MediaPlayer().apply {
-                    setDataSource(path)
-                    isLooping = true
-                    prepare()
-                }
-            }.getOrNull()
+            val mp = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaPlayer().apply {
+                        setDataSource(path)
+                        isLooping = true
+                        prepare()
+                    }
+                }.getOrNull()
+            }
+            if (!isActive) {
+                runCatching { mp?.release() }
+                return@LaunchedEffect
+            }
             bgmPlayer = mp
             if (mp != null && effectivePlaying && !isMuted) {
-                runCatching { mp.start() }
+                runCatching {
+                    val hasVoice = !activeAudioPath.isNullOrBlank() || (project.includeVoiceover && activeNarration.isNotBlank())
+                    val ducked = if (hasVoice) 0.65f else 1f
+                    val vol = project.bgmVolume.coerceIn(0f, 1f) * ducked
+                    mp.setVolume(vol, vol)
+                    mp.start()
+                }
             }
         }
     }
@@ -282,7 +325,7 @@ fun EditorScreen(
     }
 
     // Fallback TTS preview when a scene has no custom MP3 audio
-    LaunchedEffect(effectivePlaying, isMuted, project.includeVoiceover, activeSceneIndex, activeAudioPath, activeNarration, project.speechRate) {
+    LaunchedEffect(effectivePlaying, isMuted, project.includeVoiceover, activeSceneIndex, loopEpoch, activeAudioPath, activeNarration, project.speechRate) {
         val shouldSpeak = effectivePlaying &&
             !isMuted &&
             project.includeVoiceover &&
@@ -385,7 +428,10 @@ fun EditorScreen(
                 previewHeight = animatedPreviewHeight,
                 bitmapCache = bitmapCache,
                 onTogglePlay = { isPlaying = !isPlaying },
-                onRestart = { seekTo(0L) },
+                onRestart = {
+                    seekTo(0L)
+                    loopEpoch++
+                },
                 onSeek = seekTo,
                 onToggleMute = { isMuted = !isMuted },
                 onToggleSafeZone = { showSafeZone = !showSafeZone },

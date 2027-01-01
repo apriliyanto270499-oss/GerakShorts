@@ -8,8 +8,10 @@ import java.io.File
 
 class ProjectRepository(context: Context) {
 
-    private val projectsDir = File(context.filesDir, "projects").apply { mkdirs() }
-    private val prefs = context.getSharedPreferences("gerakshorts_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val projectsDir = File(appContext.filesDir, "projects").apply { mkdirs() }
+    private val prefs = appContext.getSharedPreferences("gerakshorts_prefs", Context.MODE_PRIVATE)
+    private val writeLock = Any()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -28,40 +30,116 @@ class ProjectRepository(context: Context) {
 
     fun saveProject(project: VideoProject): VideoProject {
         val updated = project.copy(updatedAt = System.currentTimeMillis())
-        val file = File(projectsDir, "${updated.id}.json")
-        file.writeText(json.encodeToString(updated))
+        val target = File(projectsDir, "${updated.id}.json")
+        val tmp = File(projectsDir, "${updated.id}.json.tmp")
+        val encoded = json.encodeToString(updated)
+        synchronized(writeLock) {
+            tmp.writeText(encoded)
+            if (!tmp.renameTo(target)) {
+                target.writeText(encoded)
+                tmp.delete()
+            }
+        }
         return updated
     }
 
     fun deleteProject(projectId: String) {
-        File(projectsDir, "$projectId.json").delete()
+        synchronized(writeLock) {
+            File(projectsDir, "$projectId.json").delete()
+            File(projectsDir, "$projectId.json.tmp").delete()
+        }
+    }
+
+    /**
+     * Deletes orphan image/audio files not referenced by any saved project or [extraKeepPaths].
+     * Skips files modified within [minAgeMs] so in-progress drafts/imports are never removed.
+     */
+    fun cleanupOrphanMedia(
+        extraKeepPaths: Set<String> = emptySet(),
+        minAgeMs: Long = 5 * 60 * 1000L
+    ) {
+        val referenced = mutableSetOf<String>()
+        referenced.addAll(extraKeepPaths)
+        listProjects().forEach { proj ->
+            proj.bgmPath?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+            proj.scenes.forEach { sc ->
+                sc.imagePath?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+                sc.audioPath?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+            }
+        }
+
+        val cutoff = System.currentTimeMillis() - minAgeMs
+        listOf("scene_images", "scene_audio").forEach { dirName ->
+            val dir = File(appContext.filesDir, dirName)
+            if (!dir.exists() || !dir.isDirectory) return@forEach
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.lastModified() < cutoff &&
+                    file.absolutePath !in referenced
+                ) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
     }
 
     fun loadSettings(): AppSettings {
         val providerName = prefs.getString("ai_provider", AiProvider.GEMINI.name) ?: AiProvider.GEMINI.name
         val provider = runCatching { AiProvider.valueOf(providerName) }.getOrDefault(AiProvider.GEMINI)
+        val rawGeminiModel = prefs.getString("gemini_model", AiProvider.GEMINI.defaultModel)
+            ?.trim()
+            ?.removePrefix("models/")
+            ?: AiProvider.GEMINI.defaultModel
+        val geminiModel = when {
+            rawGeminiModel.isBlank() || rawGeminiModel in DEPRECATED_GEMINI_MODELS -> {
+                AiProvider.GEMINI.defaultModel
+            }
+            else -> rawGeminiModel
+        }
+        if (geminiModel != rawGeminiModel) {
+            prefs.edit().putString("gemini_model", geminiModel).apply()
+        }
+        val groqModel = (prefs.getString("groq_model", AiProvider.GROQ.defaultModel) ?: AiProvider.GROQ.defaultModel)
+            .trim()
+            .ifEmpty { AiProvider.GROQ.defaultModel }
         return AppSettings(
             aiProvider = provider,
             geminiApiKey = prefs.getString("gemini_key", "") ?: "",
-            geminiModel = prefs.getString("gemini_model", AiProvider.GEMINI.defaultModel)
-                ?: AiProvider.GEMINI.defaultModel,
+            geminiModel = geminiModel,
             groqApiKey = prefs.getString("groq_key", "") ?: "",
-            groqModel = prefs.getString("groq_model", AiProvider.GROQ.defaultModel)
-                ?: AiProvider.GROQ.defaultModel,
+            groqModel = groqModel,
             defaultSpeechRate = prefs.getFloat("default_speech_rate", 1.05f),
             defaultHighRes = prefs.getBoolean("default_high_res", false)
         )
     }
 
     fun saveSettings(settings: AppSettings) {
+        val normalizedGeminiModel = settings.geminiModel
+            .trim()
+            .removePrefix("models/")
+            .ifEmpty { AiProvider.GEMINI.defaultModel }
+        val normalizedGroqModel = settings.groqModel
+            .trim()
+            .ifEmpty { AiProvider.GROQ.defaultModel }
         prefs.edit()
             .putString("ai_provider", settings.aiProvider.name)
             .putString("gemini_key", settings.geminiApiKey.trim())
-            .putString("gemini_model", settings.geminiModel.trim().ifEmpty { AiProvider.GEMINI.defaultModel })
+            .putString("gemini_model", normalizedGeminiModel)
             .putString("groq_key", settings.groqApiKey.trim())
-            .putString("groq_model", settings.groqModel.trim().ifEmpty { AiProvider.GROQ.defaultModel })
+            .putString("groq_model", normalizedGroqModel)
             .putFloat("default_speech_rate", settings.defaultSpeechRate.coerceIn(0.75f, 1.5f))
             .putBoolean("default_high_res", settings.defaultHighRes)
             .apply()
+    }
+
+    companion object {
+        private val DEPRECATED_GEMINI_MODELS = setOf(
+            "gemini-1.0-pro",
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-8b",
+            "gemini-1.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash"
+        )
     }
 }

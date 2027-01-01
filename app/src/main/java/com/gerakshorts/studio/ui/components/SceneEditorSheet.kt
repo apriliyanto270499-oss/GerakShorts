@@ -367,17 +367,17 @@ fun SceneEditorSheet(
                 }
             }
 
-            // Duration slider
+            // Duration slider (matches 2s..15s auto-fit audio range)
             val seconds = draft.durationMs / 1000f
             Text(
                 "Durasi Adegan: ${String.format("%.1f", seconds)} detik",
                 style = MaterialTheme.typography.titleMedium
             )
             Slider(
-                value = seconds.coerceIn(2f, 10f),
+                value = seconds.coerceIn(2f, 15f),
                 onValueChange = { draft = draft.copy(durationMs = (it * 1000f).toLong()) },
-                valueRange = 2f..10f,
-                steps = 15
+                valueRange = 2f..15f,
+                steps = 25
             )
 
             Spacer(Modifier.height(4.dp))

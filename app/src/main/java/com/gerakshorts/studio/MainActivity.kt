@@ -2,6 +2,7 @@ package com.gerakshorts.studio
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -17,6 +18,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
@@ -58,12 +60,33 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
     val exportState by vm.exportState.collectAsState()
     val toastMessage by vm.toastMessage.collectAsState()
 
-    var screen by remember { mutableStateOf(Screen.HOME) }
-    var previousScreen by remember { mutableStateOf(Screen.HOME) }
-    var audioTargetSceneId by remember { mutableStateOf<String?>(null) }
+    var screenName by rememberSaveable { mutableStateOf(Screen.HOME.name) }
+    var previousScreenName by rememberSaveable { mutableStateOf(Screen.HOME.name) }
+    var audioTargetSceneId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAiDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
     var isAppInForeground by remember { mutableStateOf(true) }
+
+    val screen = runCatching { Screen.valueOf(screenName) }.getOrDefault(Screen.HOME)
+    val previousScreen = runCatching { Screen.valueOf(previousScreenName) }.getOrDefault(Screen.HOME)
+    fun navigateTo(target: Screen) {
+        screenName = target.name
+    }
+    fun setPrevScreen(prev: Screen) {
+        previousScreenName = prev.name
+    }
+
+    BackHandler(enabled = screen == Screen.EDITOR || screen == Screen.SETTINGS) {
+        when (screen) {
+            Screen.EDITOR -> {
+                vm.flushPendingSave()
+                vm.stopPreviewSpeech()
+                navigateTo(Screen.HOME)
+            }
+            Screen.SETTINGS -> navigateTo(previousScreen)
+            else -> Unit
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -104,7 +127,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                         projects = projects,
                         onNewProject = {
                             vm.createNewProject()
-                            screen = Screen.EDITOR
+                            navigateTo(Screen.EDITOR)
                         },
                         onOpenAiGenerator = {
                             vm.clearAiError()
@@ -112,16 +135,16 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                         },
                         onOpenTemplate = { tpl ->
                             vm.createFromTemplate(tpl)
-                            screen = Screen.EDITOR
+                            navigateTo(Screen.EDITOR)
                         },
                         onOpenProject = { proj ->
                             vm.openProject(proj)
-                            screen = Screen.EDITOR
+                            navigateTo(Screen.EDITOR)
                         },
                         onDeleteProject = { id -> vm.deleteProject(id) },
                         onOpenSettings = {
-                            previousScreen = Screen.HOME
-                            screen = Screen.SETTINGS
+                            setPrevScreen(Screen.HOME)
+                            navigateTo(Screen.SETTINGS)
                         }
                     )
                 }
@@ -129,17 +152,17 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                 Screen.EDITOR -> {
                     val proj = currentProject
                     if (proj == null) {
-                        screen = Screen.HOME
+                        navigateTo(Screen.HOME)
                     } else {
                         EditorScreen(
                             project = proj,
                             bitmapCache = vm.bitmapCache,
                             isFetchingImage = isFetchingImage,
-                            isPausedExternally = !isAppInForeground || showAiDialog || showExportDialog || screen != Screen.EDITOR,
+                            isPausedExternally = !isAppInForeground || showAiDialog || showExportDialog,
                             onBack = {
                                 vm.flushPendingSave()
                                 vm.stopPreviewSpeech()
-                                screen = Screen.HOME
+                                navigateTo(Screen.HOME)
                             },
                             onOpenExport = {
                                 vm.flushPendingSave()
@@ -159,7 +182,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                                 audioTargetSceneId = sc?.id
                                 vm.flushPendingSave()
                                 vm.stopPreviewSpeech()
-                                screen = Screen.AUDIO_BROWSER
+                                navigateTo(Screen.AUDIO_BROWSER)
                             },
                             onRemoveSceneAudio = { s, cb -> vm.removeAudioFromScene(s, cb) },
                             onPickBgmUri = { uri -> vm.importBgmFromUri(uri) },
@@ -175,7 +198,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                 Screen.AUDIO_BROWSER -> {
                     val proj = currentProject
                     if (proj == null) {
-                        screen = Screen.HOME
+                        navigateTo(Screen.HOME)
                     } else {
                         val targetScene = proj.scenes.firstOrNull { it.id == audioTargetSceneId }
                         val targetIdx = proj.scenes.indexOfFirst { it.id == audioTargetSceneId }
@@ -195,7 +218,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             isForBgm = isForBgm,
                             onBack = {
                                 vm.stopPreviewSpeech()
-                                screen = Screen.EDITOR
+                                navigateTo(Screen.EDITOR)
                             },
                             onAudioReady = { audio, fitDuration ->
                                 vm.stopPreviewSpeech()
@@ -204,7 +227,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                                 } else {
                                     vm.attachBgm(audio)
                                 }
-                                screen = Screen.EDITOR
+                                navigateTo(Screen.EDITOR)
                             },
                             onPreviewAudio = { path -> vm.playAudioPreview(path) },
                             onShowMessage = { msg -> vm.showMessage(msg) }
@@ -215,7 +238,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                 Screen.SETTINGS -> {
                     SettingsScreen(
                         settings = settings,
-                        onBack = { screen = previousScreen },
+                        onBack = { navigateTo(previousScreen) },
                         onSave = { vm.saveSettings(it) }
                     )
                 }
@@ -231,13 +254,13 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
             onDismiss = { showAiDialog = false },
             onOpenSettings = {
                 showAiDialog = false
-                previousScreen = screen
-                screen = Screen.SETTINGS
+                setPrevScreen(screen)
+                navigateTo(Screen.SETTINGS)
             },
             onGenerate = { topic, style, count ->
                 vm.generateWithAi(topic, style, count) {
                     showAiDialog = false
-                    screen = Screen.EDITOR
+                    navigateTo(Screen.EDITOR)
                 }
             }
         )

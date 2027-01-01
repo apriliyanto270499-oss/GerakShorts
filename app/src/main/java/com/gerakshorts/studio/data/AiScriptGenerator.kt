@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -19,6 +20,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 object AiScriptGenerator {
 
@@ -145,9 +147,82 @@ object AiScriptGenerator {
         Variasikan mode, motionTemplate, dan palette antar adegan agar dinamis. Adegan pertama harus menjadi hook kuat.
     """.trimIndent()
 
+    /**
+     * Verifies the API key by fetching available text-generation models from the provider.
+     * Returns a sorted list of usable model IDs on success.
+     */
+    suspend fun fetchAvailableModels(
+        provider: AiProvider,
+        apiKey: String
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            require(cleanKey.isNotEmpty()) { "API Key belum diisi." }
+
+            when (provider) {
+                AiProvider.GEMINI -> {
+                    val response = getJson(
+                        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+                        mapOf("x-goog-api-key" to cleanKey)
+                    )
+                    val root = json.parseToJsonElement(response).jsonObject
+                    val models = root["models"] as? JsonArray
+                        ?: error("Daftar model Gemini tidak ditemukan.")
+                    val ids = models.mapNotNull { elem ->
+                        val obj = elem as? JsonObject ?: return@mapNotNull null
+                        val methods = (obj["supportedGenerationMethods"] as? JsonArray)
+                            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                            .orEmpty()
+                        if ("generateContent" !in methods) return@mapNotNull null
+                        val id = obj["name"]?.jsonPrimitive?.contentOrNull
+                            ?.removePrefix("models/")
+                            ?.trim()
+                            ?: return@mapNotNull null
+                        val lower = id.lowercase()
+                        if (!lower.startsWith("gemini-")) return@mapNotNull null
+                        if (lower.contains("embedding") || lower.contains("imagen") ||
+                            lower.contains("tts") || lower.contains("audio") || lower.contains("live")
+                        ) return@mapNotNull null
+                        id
+                    }.distinct()
+                    if (ids.isEmpty()) error("API Key valid, tetapi tidak ada model generateContent tersedia.")
+                    ids.sortedByDescending { id ->
+                        when {
+                            id == AiProvider.GEMINI.defaultModel -> 100
+                            id.contains("flash-lite") -> 80
+                            id.contains("flash") -> 70
+                            else -> 50
+                        }
+                    }
+                }
+
+                AiProvider.GROQ -> {
+                    val response = getJson(
+                        "https://api.groq.com/openai/v1/models",
+                        mapOf("Authorization" to "Bearer $cleanKey")
+                    )
+                    val root = json.parseToJsonElement(response).jsonObject
+                    val data = root["data"] as? JsonArray
+                        ?: error("Daftar model Groq tidak ditemukan.")
+                    val ids = data.mapNotNull { elem ->
+                        val obj = elem as? JsonObject ?: return@mapNotNull null
+                        val active = obj["active"]?.jsonPrimitive?.booleanOrNull ?: true
+                        if (!active) return@mapNotNull null
+                        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
+                        val lower = id.lowercase()
+                        if (lower.contains("whisper") || lower.contains("tts") ||
+                            lower.contains("guard") || lower.contains("playai")
+                        ) return@mapNotNull null
+                        id
+                    }.distinct().sorted()
+                    if (ids.isEmpty()) error("API Key valid, tetapi tidak ada model teks aktif di Groq.")
+                    ids
+                }
+            }
+        }
+    }
+
     private fun callGemini(apiKey: String, model: String, prompt: String): String {
-        val safeModel = model.ifBlank { AiProvider.GEMINI.defaultModel }
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent?key=$apiKey"
         val body = buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
@@ -164,17 +239,63 @@ object AiScriptGenerator {
             })
         }
 
-        val response = postJson(endpoint, body.toString(), emptyMap())
-        val root = json.parseToJsonElement(response).jsonObject
-        val candidates = root["candidates"] as? JsonArray
-            ?: error("Respons Gemini tidak berisi kandidat: ${response.take(200)}")
-        val text = candidates.firstOrNull()
-            ?.jsonObject?.get("content")
-            ?.jsonObject?.get("parts")
-            ?.jsonArray?.firstOrNull()
-            ?.jsonObject?.get("text")
-            ?.jsonPrimitive?.contentOrNull
-        return text ?: error("Teks respons Gemini kosong.")
+        val initialModel = model
+            .trim()
+            .removePrefix("models/")
+            .ifBlank { AiProvider.GEMINI.defaultModel }
+        val tried = mutableSetOf<String>()
+        var currentModel = initialModel
+        var lastError: Throwable? = null
+
+        repeat(2) { attempt ->
+            tried.add(currentModel)
+            val encodedModel = URLEncoder.encode(currentModel, "UTF-8")
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent"
+            try {
+                val response = postJson(
+                    endpoint,
+                    body.toString(),
+                    mapOf("x-goog-api-key" to apiKey)
+                )
+                val root = json.parseToJsonElement(response).jsonObject
+                val candidates = root["candidates"] as? JsonArray
+                    ?: error("Respons Gemini tidak berisi kandidat: ${response.take(200)}")
+                val parts = candidates.firstOrNull()
+                    ?.jsonObject?.get("content")
+                    ?.jsonObject?.get("parts")
+                    ?.jsonArray
+                // Skip internal "thought" parts emitted by reasoning/thinking Gemini models
+                val text = parts
+                    ?.firstOrNull { part ->
+                        val obj = part as? JsonObject ?: return@firstOrNull false
+                        val isThought = obj["thought"]?.jsonPrimitive?.booleanOrNull == true
+                        !isThought && !obj["text"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+                    }
+                    ?.jsonObject?.get("text")
+                    ?.jsonPrimitive?.contentOrNull
+                    ?: parts?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+                return text ?: error("Teks respons Gemini kosong.")
+            } catch (e: Throwable) {
+                lastError = e
+                val msg = e.message.orEmpty()
+                val modelUnavailable = msg.contains("no longer available", ignoreCase = true) ||
+                    msg.contains("not found", ignoreCase = true) ||
+                    msg.contains("deprecated", ignoreCase = true) ||
+                    msg.contains("not supported for generateContent", ignoreCase = true)
+                if (attempt == 0 && modelUnavailable) {
+                    val suggested = Regex("use models/([a-zA-Z0-9._-]+)", RegexOption.IGNORE_CASE)
+                        .find(msg)?.groupValues?.getOrNull(1)
+                    val fallback = listOfNotNull(suggested, AiProvider.GEMINI.defaultModel)
+                        .firstOrNull { it !in tried }
+                    if (fallback != null) {
+                        currentModel = fallback
+                        return@repeat
+                    }
+                }
+                throw e
+            }
+        }
+        throw (lastError ?: IllegalStateException("Gagal menghubungi Gemini."))
     }
 
     private fun callGroq(apiKey: String, model: String, prompt: String): String {
@@ -210,6 +331,26 @@ object AiScriptGenerator {
         return content ?: error("Respons Groq kosong.")
     }
 
+    private fun getJson(urlStr: String, headers: Map<String, String>): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.let { BufferedReader(InputStreamReader(it)).readText() }.orEmpty()
+            if (code !in 200..299) {
+                error(parseErrorMessage(code, text))
+            }
+            text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun postJson(urlStr: String, body: String, headers: Map<String, String>): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -225,21 +366,25 @@ object AiScriptGenerator {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.let { BufferedReader(InputStreamReader(it)).readText() }.orEmpty()
             if (code !in 200..299) {
-                val msg = runCatching {
-                    val obj = json.parseToJsonElement(text) as? JsonObject
-                    val err = obj?.get("error")
-                    when (err) {
-                        is JsonObject -> err["message"]?.jsonPrimitive?.contentOrNull
-                        is JsonPrimitive -> err.contentOrNull
-                        else -> null
-                    }
-                }.getOrNull()
-                error(msg ?: "HTTP $code: ${text.take(200)}")
+                error(parseErrorMessage(code, text))
             }
             text
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun parseErrorMessage(code: Int, text: String): String {
+        val msg = runCatching {
+            val obj = json.parseToJsonElement(text) as? JsonObject
+            val err = obj?.get("error")
+            when (err) {
+                is JsonObject -> err["message"]?.jsonPrimitive?.contentOrNull
+                is JsonPrimitive -> err.contentOrNull
+                else -> null
+            }
+        }.getOrNull()
+        return msg ?: "HTTP $code: ${text.take(200)}"
     }
 
     private fun parseDraftJson(raw: String): AiDraft {

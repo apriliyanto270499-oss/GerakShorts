@@ -21,13 +21,17 @@ import com.gerakshorts.studio.engine.ExportProgress
 import com.gerakshorts.studio.engine.ExportResult
 import com.gerakshorts.studio.engine.ImportedAudio
 import com.gerakshorts.studio.engine.VideoExporter
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
@@ -70,6 +74,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // In-memory decoded bitmap cache for smooth 9:16 preview playback
     val bitmapCache = mutableStateMapOf<String, Bitmap>()
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val saveMutex = Mutex()
     private var exportJob: Job? = null
     private var saveJob: Job? = null
     private var hasUnsavedChanges = false
@@ -80,12 +86,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     init {
         refreshProjects()
         initPreviewTts()
+        scheduleOrphanCleanup()
+    }
+
+    private fun scheduleOrphanCleanup() {
+        ioScope.launch {
+            val currentKeep = buildSet {
+                _currentProject.value?.let { proj ->
+                    proj.bgmPath?.takeIf { it.isNotBlank() }?.let(::add)
+                    proj.scenes.forEach { sc ->
+                        sc.imagePath?.takeIf { it.isNotBlank() }?.let(::add)
+                        sc.audioPath?.takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+            }
+            repo.cleanupOrphanMedia(extraKeepPaths = currentKeep)
+        }
     }
 
     private fun initPreviewTts() {
         previewTts = TextToSpeech(getApplication()) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val idLocale = Locale("id", "ID")
+                val idLocale = Locale.forLanguageTag("id-ID")
                 val res = previewTts?.setLanguage(idLocale)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     previewTts?.setLanguage(Locale.getDefault())
@@ -129,12 +151,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         runCatching {
             val player = MediaPlayer().apply {
                 setDataSource(path)
+                setOnPreparedListener { mp ->
+                    if (previewPlayer === mp) {
+                        runCatching { mp.start() }
+                    } else {
+                        runCatching { mp.release() }
+                    }
+                }
                 setOnCompletionListener { mp ->
                     runCatching { mp.release() }
                     if (previewPlayer === mp) previewPlayer = null
                 }
-                prepare()
-                start()
+                setOnErrorListener { mp, _, _ ->
+                    runCatching { mp.release() }
+                    if (previewPlayer === mp) previewPlayer = null
+                    showMessage("Gagal memutar pratinjau audio.")
+                    true
+                }
+                prepareAsync()
             }
             previewPlayer = player
         }.onFailure {
@@ -169,7 +203,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         onResult: (SceneItem) -> Unit
     ) {
         viewModelScope.launch {
-            val res = AudioImportHelper.importFromUri(getApplication(), uri, "mp3")
+            val app = getApplication<Application>()
+            val ext = AudioImportHelper.resolveExtension(app, uri)
+            val res = AudioImportHelper.importFromUri(app, uri, ext)
             res.onSuccess { audio ->
                 val nextDur = if (fitDuration && audio.durationMs > 0L) {
                     (audio.durationMs + 350L).coerceIn(2000L, 15000L)
@@ -179,9 +215,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     audioDurationMs = audio.durationMs,
                     durationMs = nextDur
                 )
-                updateScene(updated)
                 onResult(updated)
-                showMessage("Audio MP3 terpasang (${String.format("%.1fs", audio.durationMs / 1000.0)})!")
+                showMessage("Audio siap (${String.format("%.1fs", audio.durationMs / 1000.0)}). Ketuk Simpan untuk menerapkan.")
             }.onFailure { err ->
                 showMessage(err.message ?: "Gagal memuat file audio.")
             }
@@ -191,9 +226,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun removeAudioFromScene(scene: SceneItem, onResult: (SceneItem) -> Unit) {
         stopPreviewSpeech()
         val updated = scene.copy(audioPath = null, audioDurationMs = 0L)
-        updateScene(updated)
         onResult(updated)
-        showMessage("Audio kustom dihapus (kembali ke TTS HP).")
+        showMessage("Audio kustom dihapus dari draf. Ketuk Simpan untuk menerapkan.")
     }
 
     fun attachBgm(audio: ImportedAudio) {
@@ -203,7 +237,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun importBgmFromUri(uri: Uri) {
         viewModelScope.launch {
-            val res = AudioImportHelper.importFromUri(getApplication(), uri, "mp3")
+            val app = getApplication<Application>()
+            val ext = AudioImportHelper.resolveExtension(app, uri)
+            val res = AudioImportHelper.importFromUri(app, uri, ext)
             res.onSuccess { attachBgm(it) }
                 .onFailure { err -> showMessage(err.message ?: "Gagal memuat musik latar.") }
         }
@@ -244,10 +280,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteProject(projectId: String) {
-        repo.deleteProject(projectId)
-        refreshProjects()
         if (_currentProject.value?.id == projectId) {
             _currentProject.value = null
+            hasUnsavedChanges = false
+        }
+        ioScope.launch {
+            saveMutex.withLock {
+                repo.deleteProject(projectId)
+            }
+            val list = repo.listProjects()
+            withContext(Dispatchers.Main) {
+                _projects.value = list
+            }
+            scheduleOrphanCleanup()
         }
     }
 
@@ -262,20 +307,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (saveImmediately) {
             saveJob?.cancel()
             hasUnsavedChanges = false
-            val saved = repo.saveProject(updated)
-            _currentProject.value = saved
-            refreshProjects()
+            persistProjectAsync(updated)
         } else {
             hasUnsavedChanges = true
             saveJob?.cancel()
-            saveJob = viewModelScope.launch(Dispatchers.IO) {
+            saveJob = ioScope.launch {
                 delay(350L)
                 val latest = _currentProject.value ?: return@launch
-                repo.saveProject(latest)
-                hasUnsavedChanges = false
-                withContext(Dispatchers.Main) {
-                    refreshProjects()
+                if (latest.id != updated.id) return@launch
+                saveMutex.withLock {
+                    repo.saveProject(latest)
                 }
+                hasUnsavedChanges = false
+                val list = repo.listProjects()
+                withContext(Dispatchers.Main) {
+                    _projects.value = list
+                }
+            }
+        }
+    }
+
+    private fun persistProjectAsync(project: VideoProject) {
+        ioScope.launch {
+            saveMutex.withLock {
+                repo.saveProject(project)
+            }
+            val list = repo.listProjects()
+            withContext(Dispatchers.Main) {
+                _projects.value = list
             }
         }
     }
@@ -284,9 +343,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!hasUnsavedChanges) return
         saveJob?.cancel()
         val latest = _currentProject.value ?: return
-        repo.saveProject(latest)
         hasUnsavedChanges = false
-        refreshProjects()
+        persistProjectAsync(latest)
     }
 
     fun updateScene(updated: SceneItem) {
@@ -344,9 +402,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             res.onSuccess { path ->
                 ensureBitmapLoaded(path)
                 val updated = scene.copy(imagePath = path)
-                updateScene(updated)
                 onResult(updated)
-                showMessage("Gambar berhasil dipasang ke adegan!")
+                showMessage("Gambar siap! Ketuk Simpan untuk menerapkan ke adegan.")
             }.onFailure { err ->
                 showMessage(err.message ?: "Gagal memuat gambar.")
             }
@@ -361,9 +418,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             res.onSuccess { path ->
                 ensureBitmapLoaded(path)
                 val updated = scene.copy(imagePath = path, visualPrompt = prompt)
-                updateScene(updated)
                 onResult(updated)
-                showMessage("Gambar AI gratis berhasil dibuat!")
+                showMessage("Gambar AI siap! Ketuk Simpan untuk menerapkan ke adegan.")
             }.onFailure { err ->
                 showMessage(err.message ?: "Gagal membuat gambar AI.")
             }

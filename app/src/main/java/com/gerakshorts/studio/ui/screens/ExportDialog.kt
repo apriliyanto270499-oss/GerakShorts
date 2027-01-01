@@ -153,6 +153,13 @@ fun ExportDialog(
                                 if (res.hasAudio) " (dengan audio)" else " (video saja)",
                             style = MaterialTheme.typography.bodySmall
                         )
+                        if (!res.audioWarning.isNullOrBlank()) {
+                            Text(
+                                text = res.audioWarning,
+                                color = StudioRed,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                         OutlinedButton(
                             onClick = {
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {

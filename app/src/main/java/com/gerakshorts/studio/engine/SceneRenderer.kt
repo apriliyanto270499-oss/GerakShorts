@@ -42,6 +42,52 @@ object SceneRenderer {
     private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val vignettePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val wavePath = Path()
+    private val tempRect = RectF()
+    private val boldTypeface: Typeface by lazy { Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
+    private val colorFilterCache: Map<ColorFilter, ColorMatrixColorFilter?> by lazy {
+        mapOf(
+            ColorFilter.NONE to null,
+            ColorFilter.CINEMATIC to ColorMatrixColorFilter(ColorMatrix().apply {
+                setSaturation(0.88f)
+                postConcat(ColorMatrix(floatArrayOf(
+                    1.08f, 0f, 0f, 0f, -8f,
+                    0f, 1.04f, 0f, 0f, -4f,
+                    0f, 0f, 1.12f, 0f, 6f,
+                    0f, 0f, 0f, 1f, 0f
+                )))
+            }),
+            ColorFilter.WARM to ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+                1.14f, 0f, 0f, 0f, 10f,
+                0f, 1.04f, 0f, 0f, 2f,
+                0f, 0f, 0.86f, 0f, -10f,
+                0f, 0f, 0f, 1f, 0f
+            ))),
+            ColorFilter.COOL to ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+                0.88f, 0f, 0f, 0f, -8f,
+                0f, 1.02f, 0f, 0f, 0f,
+                0f, 0f, 1.18f, 0f, 14f,
+                0f, 0f, 0f, 1f, 0f
+            ))),
+            ColorFilter.NEON to ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+                1.18f, 0f, 0.14f, 0f, 6f,
+                0f, 0.90f, 0.10f, 0f, -12f,
+                0.15f, 0f, 1.28f, 0f, 18f,
+                0f, 0f, 0f, 1f, 0f
+            ))),
+            ColorFilter.NOIR to ColorMatrixColorFilter(ColorMatrix().apply {
+                setSaturation(0.08f)
+                postConcat(ColorMatrix(floatArrayOf(
+                    1.26f, 0f, 0f, 0f, -24f,
+                    0f, 1.26f, 0f, 0f, -24f,
+                    0f, 0f, 1.26f, 0f, -24f,
+                    0f, 0f, 0f, 1f, 0f
+                )))
+            })
+        )
+    }
+    private var lastDashScale = -1f
 
     fun renderFrame(
         canvas: Canvas,
@@ -343,10 +389,9 @@ object SceneRenderer {
     private fun drawWaveEnergy(canvas: Canvas, w: Float, h: Float, scale: Float, palette: AccentPalette, t: Float) {
         val c1 = palette.primaryHex.toInt()
         val c2 = palette.secondaryHex.toInt()
-        val path = Path()
 
         for (layer in 0 until 5) {
-            path.reset()
+            wavePath.reset()
             val baseY = h * (0.46f + layer * 0.065f)
             val amp = (28f + layer * 10f) * scale
             val freq = 0.0085f + layer * 0.0018f
@@ -356,12 +401,12 @@ object SceneRenderer {
             while (x <= w + step) {
                 val y = baseY + sin(x * freq + t * speed + layer) * amp +
                     cos(x * freq * 0.55f - t * speed * 0.7f) * (amp * 0.4f)
-                if (x == 0f) path.moveTo(x, y) else path.lineTo(x, y)
+                if (x == 0f) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
                 x += step
             }
             strokePaint.color = withAlpha(if (layer % 2 == 0) c1 else c2, 185 - layer * 24)
             strokePaint.strokeWidth = (4.5f - layer * 0.45f) * scale
-            canvas.drawPath(path, strokePaint)
+            canvas.drawPath(wavePath, strokePaint)
         }
     }
 
@@ -398,16 +443,17 @@ object SceneRenderer {
         canvas.drawCircle(cx, cy, radius - 18f * scale, shapePaint)
 
         // Number 3 -> 2 -> 1 -> checkmark
+        val stageProgress = progress.coerceIn(0f, 0.9999f)
         val displayText = when {
-            progress < 0.25f -> "3"
-            progress < 0.50f -> "2"
-            progress < 0.75f -> "1"
+            stageProgress < 0.25f -> "3"
+            stageProgress < 0.50f -> "2"
+            stageProgress < 0.75f -> "1"
             else -> "!"
         }
-        val pop = 1f + 0.14f * (1f - ((progress * 4f) % 1f))
+        val pop = 1f + 0.14f * (1f - ((stageProgress * 4f) % 1f))
         textPaint.color = palette.primaryHex.toInt()
         textPaint.textSize = 98f * scale * pop
-        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.typeface = boldTypeface
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.setShadowLayer(18f * scale, 0f, 0f, withAlpha(palette.primaryHex.toInt(), 180))
         val textY = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
@@ -469,49 +515,7 @@ object SceneRenderer {
     }
 
     private fun buildColorFilter(filter: ColorFilter): ColorMatrixColorFilter? {
-        return when (filter) {
-            ColorFilter.NONE -> null
-            ColorFilter.CINEMATIC -> ColorMatrixColorFilter(ColorMatrix().apply {
-                setSaturation(0.88f)
-                postConcat(ColorMatrix(floatArrayOf(
-                    1.08f, 0f, 0f, 0f, -8f,
-                    0f, 1.04f, 0f, 0f, -4f,
-                    0f, 0f, 1.12f, 0f, 6f,
-                    0f, 0f, 0f, 1f, 0f
-                )))
-            })
-
-            ColorFilter.WARM -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
-                1.14f, 0f, 0f, 0f, 10f,
-                0f, 1.04f, 0f, 0f, 2f,
-                0f, 0f, 0.86f, 0f, -10f,
-                0f, 0f, 0f, 1f, 0f
-            )))
-
-            ColorFilter.COOL -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
-                0.88f, 0f, 0f, 0f, -8f,
-                0f, 1.02f, 0f, 0f, 0f,
-                0f, 0f, 1.18f, 0f, 14f,
-                0f, 0f, 0f, 1f, 0f
-            )))
-
-            ColorFilter.NEON -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
-                1.18f, 0f, 0.14f, 0f, 6f,
-                0f, 0.90f, 0.10f, 0f, -12f,
-                0.15f, 0f, 1.28f, 0f, 18f,
-                0f, 0f, 0f, 1f, 0f
-            )))
-
-            ColorFilter.NOIR -> ColorMatrixColorFilter(ColorMatrix().apply {
-                setSaturation(0.08f)
-                postConcat(ColorMatrix(floatArrayOf(
-                    1.26f, 0f, 0f, 0f, -24f,
-                    0f, 1.26f, 0f, 0f, -24f,
-                    0f, 0f, 1.26f, 0f, -24f,
-                    0f, 0f, 0f, 1f, 0f
-                )))
-            })
-        }
+        return colorFilterCache[filter]
     }
 
     private fun drawReadabilityOverlay(canvas: Canvas, w: Float, h: Float, palette: AccentPalette) {
@@ -559,7 +563,7 @@ object SceneRenderer {
         if (scene.badgeText.isNotBlank()) {
             val badge = scene.badgeText.uppercase().trim()
             textPaint.textSize = 24f * scale
-            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textPaint.typeface = boldTypeface
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = Color.parseColor("#07101C")
             val textW = textPaint.measureText(badge)
@@ -582,7 +586,7 @@ object SceneRenderer {
         if (scene.headline.isNotBlank()) {
             val maxW = (w * 0.84f).toInt().coerceAtLeast(100)
             textPaint.textSize = 54f * scale
-            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textPaint.typeface = boldTypeface
             textPaint.textAlign = Paint.Align.LEFT
             textPaint.color = withAlpha(Color.WHITE, alpha)
             textPaint.setShadowLayer(
@@ -637,7 +641,7 @@ object SceneRenderer {
 
         val fontSize = 38f * scale * project.subtitleScale.coerceIn(0.75f, 1.35f)
         textPaint.textSize = fontSize
-        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.typeface = boldTypeface
         textPaint.textAlign = Paint.Align.LEFT
 
         val maxLineW = w * 0.80f
@@ -769,7 +773,7 @@ object SceneRenderer {
 
     private fun drawWatermark(canvas: Canvas, w: Float, h: Float, scale: Float, text: String) {
         textPaint.textSize = 20f * scale
-        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textPaint.typeface = boldTypeface
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.argb(175, 255, 255, 255)
         textPaint.setShadowLayer(6f * scale, 0f, 2f * scale, Color.argb(180, 0, 0, 0))
@@ -778,14 +782,14 @@ object SceneRenderer {
     }
 
     private fun drawSafeZoneOverlay(canvas: Canvas, w: Float, h: Float, scale: Float) {
-        val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.argb(135, 250, 204, 21)
-            strokeWidth = 2f * scale
-            pathEffect = DashPathEffect(floatArrayOf(12f * scale, 10f * scale), 0f)
+        if (lastDashScale != scale) {
+            dashPaint.color = Color.argb(135, 250, 204, 21)
+            dashPaint.strokeWidth = 2f * scale
+            dashPaint.pathEffect = DashPathEffect(floatArrayOf(12f * scale, 10f * scale), 0f)
+            lastDashScale = scale
         }
-        val zoneRect = RectF(w * 0.04f, h * 0.11f, w * 0.84f, h * 0.78f)
-        canvas.drawRoundRect(zoneRect, 18f * scale, 18f * scale, dashPaint)
+        tempRect.set(w * 0.04f, h * 0.11f, w * 0.84f, h * 0.78f)
+        canvas.drawRoundRect(tempRect, 18f * scale, 18f * scale, dashPaint)
 
         // Right-side TikTok/Shorts button guide
         shapePaint.color = Color.argb(55, 250, 204, 21)

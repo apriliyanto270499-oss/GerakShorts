@@ -80,7 +80,7 @@ enum class AccentPalette(
 
 @Serializable
 enum class AiProvider(val label: String, val defaultModel: String) {
-    GEMINI("Gemini (Gratis Tier)", "gemini-2.5-flash"),
+    GEMINI("Gemini (Gratis Tier)", "gemini-3.5-flash-lite"),
     GROQ("Groq (Cepat & Gratis Tier)", "llama-3.3-70b-versatile")
 }
 

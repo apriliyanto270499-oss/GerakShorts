@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.AlertDialog
@@ -64,7 +65,10 @@ fun AiGeneratorDialog(
         icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
         title = { Text("Buat Skrip Shorts dengan AI") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text(
                     "Penyedia aktif: ${settings.aiProvider.label}",
                     style = MaterialTheme.typography.bodySmall
@@ -82,7 +86,8 @@ fun AiGeneratorDialog(
                 OutlinedTextField(
                     value = topic,
                     onValueChange = { topic = it },
-                    label = { Text("Topik Video (mis. 4 fakta unik kucing)") },
+                    label = { Text("Topik Video") },
+                    placeholder = { Text("mis. 4 fakta unik kucing") },
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -112,6 +117,9 @@ fun AiGeneratorDialog(
                         color = StudioRed,
                         style = MaterialTheme.typography.bodySmall
                     )
+                    TextButton(onClick = onOpenSettings) {
+                        Text("Cek API Key & Model di Pengaturan")
+                    }
                 }
             }
         },

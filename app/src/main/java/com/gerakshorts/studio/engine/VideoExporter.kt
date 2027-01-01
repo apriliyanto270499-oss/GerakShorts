@@ -18,6 +18,7 @@ import com.gerakshorts.studio.data.ExportResolution
 import com.gerakshorts.studio.data.FreeImageFetcher
 import com.gerakshorts.studio.data.VideoProject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -35,7 +36,8 @@ data class ExportProgress(
 data class ExportResult(
     val uri: Uri,
     val displayName: String,
-    val hasAudio: Boolean
+    val hasAudio: Boolean,
+    val audioWarning: String? = null
 )
 
 /**
@@ -75,7 +77,10 @@ object VideoExporter {
             }
 
             // Step 1: Build mixed audio timeline (custom MP3/Speechma + TTS fallback + BGM)
+            val exportJob = coroutineContext[Job]
+            val checkCancelled: () -> Boolean = { exportJob?.isActive == false }
             var hasAudio = false
+            var audioWarning: String? = null
             val hasCustomSceneAudio = project.scenes.any { !it.audioPath.isNullOrBlank() }
             val hasBgm = !project.bgmPath.isNullOrBlank()
             if (includeAudio || hasCustomSceneAudio || hasBgm) {
@@ -90,9 +95,10 @@ object VideoExporter {
 
                 val bounds = project.sceneBounds()
                 bounds.forEachIndexed { idx, (scene, startMs, endMs) ->
+                    coroutineContext.ensureActive()
                     val path = scene.audioPath ?: return@forEachIndexed
                     onProgress(ExportProgress(0.04f, "Memuat audio adegan ${idx + 1}/${bounds.size}…"))
-                    val pcm = AudioImportHelper.decodeToMonoPcm(path, sampleRate)
+                    val pcm = AudioImportHelper.decodeToMonoPcm(path, sampleRate, checkCancelled)
                     if (pcm != null && pcm.isNotEmpty()) {
                         scenesWithCustomAudio.add(scene.id)
                         hasAnyAudio = true
@@ -137,7 +143,7 @@ object VideoExporter {
                 val bgmPath = project.bgmPath
                 if (!bgmPath.isNullOrBlank()) {
                     onProgress(ExportProgress(0.12f, "Mencampur musik latar (BGM)…"))
-                    val bgmPcm = AudioImportHelper.decodeToMonoPcm(bgmPath, sampleRate)
+                    val bgmPcm = AudioImportHelper.decodeToMonoPcm(bgmPath, sampleRate, checkCancelled)
                     if (bgmPcm != null && bgmPcm.isNotEmpty()) {
                         hasAnyAudio = true
                         val baseVol = project.bgmVolume.coerceIn(0f, 1f)
@@ -153,9 +159,15 @@ object VideoExporter {
 
                 if (hasAnyAudio) {
                     onProgress(ExportProgress(0.15f, "Mengodekan audio AAC…"))
-                    hasAudio = runCatching {
-                        encodePcmToAacM4a(mixedVoice, sampleRate, audioFile)
-                    }.isSuccess && audioFile.exists() && audioFile.length() > 0L
+                    val aacResult = runCatching {
+                        encodePcmToAacM4a(mixedVoice, sampleRate, audioFile, checkCancelled)
+                    }
+                    if (aacResult.isSuccess && audioFile.exists() && audioFile.length() > 0L) {
+                        hasAudio = true
+                    } else {
+                        val reason = aacResult.exceptionOrNull()?.message ?: "output kosong"
+                        audioWarning = "Audio gagal dikodekan ($reason). Video disimpan tanpa suara."
+                    }
                 }
             }
 
@@ -203,7 +215,7 @@ object VideoExporter {
             val savedUri = saveFileToMovies(context, finalSource, fileName)
 
             onProgress(ExportProgress(1f, "Selesai! Video tersimpan di Galeri."))
-            Result.success(ExportResult(savedUri, fileName, hasAudio))
+            Result.success(ExportResult(savedUri, fileName, hasAudio, audioWarning))
         } catch (e: Throwable) {
             Result.failure(e)
         } finally {
@@ -282,8 +294,10 @@ object VideoExporter {
                             bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
                             val image = encoder.getInputImage(inputIdx)
-                            if (image != null) {
+                                ?: error("Encoder video perangkat tidak menyediakan input Image YUV420.")
+                            try {
                                 fillYuv420ImageFromArgb(image, pixels, width, height)
+                            } finally {
                                 image.close()
                             }
                             val size = width * height * 3 / 2
@@ -386,7 +400,12 @@ object VideoExporter {
         }
     }
 
-    private fun encodePcmToAacM4a(pcm: ShortArray, sampleRate: Int, outputFile: File) {
+    private fun encodePcmToAacM4a(
+        pcm: ShortArray,
+        sampleRate: Int,
+        outputFile: File,
+        isCancelled: () -> Boolean
+    ) {
         val format = MediaFormat.createAudioFormat(AUDIO_MIME, sampleRate, 1).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
@@ -409,6 +428,7 @@ object VideoExporter {
             val totalSamples = pcm.size
 
             while (!outputDone) {
+                if (isCancelled()) error("Ekspor dibatalkan.")
                 if (!inputDone) {
                     val inputIdx = encoder.dequeueInputBuffer(10_000L)
                     if (inputIdx >= 0) {
@@ -483,43 +503,64 @@ object VideoExporter {
             val vTrackSrc = findTrack(videoExtractor, "video/")
             require(vTrackSrc >= 0) { "Track video tidak ditemukan." }
             videoExtractor.selectTrack(vTrackSrc)
-            val vTrackDst = muxer.addTrack(videoExtractor.getTrackFormat(vTrackSrc))
+            val vFmt = videoExtractor.getTrackFormat(vTrackSrc)
+            val vTrackDst = muxer.addTrack(vFmt)
+            var maxBufSize = 2 * 1024 * 1024
+            if (vFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                maxBufSize = maxOf(maxBufSize, vFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+            }
 
             audioExtractor.setDataSource(audioFile.absolutePath)
             val aTrackSrc = findTrack(audioExtractor, "audio/")
             val aTrackDst = if (aTrackSrc >= 0) {
                 audioExtractor.selectTrack(aTrackSrc)
-                muxer.addTrack(audioExtractor.getTrackFormat(aTrackSrc))
+                val aFmt = audioExtractor.getTrackFormat(aTrackSrc)
+                if (aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    maxBufSize = maxOf(maxBufSize, aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+                muxer.addTrack(aFmt)
             } else -1
 
             muxer.start()
 
-            val buffer = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+            val buffer = ByteBuffer.allocateDirect(maxBufSize)
             val info = MediaCodec.BufferInfo()
 
-            // Copy video samples
-            while (true) {
-                val sampleSize = videoExtractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                info.offset = 0
-                info.size = sampleSize
-                info.presentationTimeUs = videoExtractor.sampleTime
-                info.flags = videoExtractor.sampleFlags
-                muxer.writeSampleData(vTrackDst, buffer, info)
-                videoExtractor.advance()
-            }
+            var hasVideoSample = videoExtractor.sampleTrackIndex >= 0
+            var hasAudioSample = aTrackDst >= 0 && audioExtractor.sampleTrackIndex >= 0
 
-            // Copy audio samples
-            if (aTrackDst >= 0) {
-                while (true) {
+            // Interleave video & audio samples in ascending presentation timestamp order
+            while (hasVideoSample || hasAudioSample) {
+                val writeVideo = when {
+                    hasVideoSample && !hasAudioSample -> true
+                    !hasVideoSample && hasAudioSample -> false
+                    else -> videoExtractor.sampleTime <= audioExtractor.sampleTime
+                }
+
+                if (writeVideo) {
+                    val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) {
+                        hasVideoSample = false
+                    } else {
+                        info.offset = 0
+                        info.size = sampleSize
+                        info.presentationTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                        info.flags = videoExtractor.sampleFlags
+                        muxer.writeSampleData(vTrackDst, buffer, info)
+                        hasVideoSample = videoExtractor.advance()
+                    }
+                } else {
                     val sampleSize = audioExtractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) break
-                    info.offset = 0
-                    info.size = sampleSize
-                    info.presentationTimeUs = audioExtractor.sampleTime
-                    info.flags = audioExtractor.sampleFlags
-                    muxer.writeSampleData(aTrackDst, buffer, info)
-                    audioExtractor.advance()
+                    if (sampleSize < 0) {
+                        hasAudioSample = false
+                    } else {
+                        info.offset = 0
+                        info.size = sampleSize
+                        info.presentationTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                        info.flags = audioExtractor.sampleFlags
+                        muxer.writeSampleData(aTrackDst, buffer, info)
+                        hasAudioSample = audioExtractor.advance()
+                    }
                 }
             }
         } finally {
@@ -549,14 +590,19 @@ object VideoExporter {
             }
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 ?: error("Gagal membuat file di Galeri.")
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(source).use { inp -> inp.copyTo(out) }
-            } ?: error("Gagal menulis video ke Galeri.")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(source).use { inp -> inp.copyTo(out) }
+                } ?: error("Gagal menulis video ke Galeri.")
 
-            values.clear()
-            values.put(MediaStore.Video.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            } catch (e: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
         } else {
             @Suppress("DEPRECATION")
             val dir = File(
