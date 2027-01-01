@@ -7,23 +7,125 @@ import android.speech.tts.UtteranceProgressListener
 import com.gerakshorts.studio.data.VideoProject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Uses Android's built-in TextToSpeech (100% free, offline-capable) to synthesize
- * Indonesian voiceover narration into a single 44.1 kHz mono 16-bit PCM timeline buffer.
+ * Indonesian voiceover narration into clean 44.1 kHz mono 16-bit PCM or cached WAV files.
  */
 object TtsAudioSynthesizer {
 
     const val TARGET_SAMPLE_RATE = 44100
+    private val previewCacheMutex = Mutex()
+    private const val MAX_CACHED_WAVS = 24
+
+    /**
+     * Prefers an installed offline voice for [locale] to avoid network-streaming stutter.
+     */
+    fun applyBestLanguageAndVoice(tts: TextToSpeech, locale: Locale = Locale.forLanguageTag("id-ID")) {
+        val langResult = tts.setLanguage(locale)
+        val targetLang = if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts.setLanguage(Locale.getDefault())
+            Locale.getDefault()
+        } else {
+            locale
+        }
+        runCatching {
+            val voices = tts.voices ?: return@runCatching
+            val matching = voices.filter { v ->
+                v.locale.language.equals(targetLang.language, ignoreCase = true) &&
+                    !(v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) ?: false)
+            }
+            val best = matching
+                .filter { it.locale.country.equals(targetLang.country, ignoreCase = true) }
+                .ifEmpty { matching }
+                .minByOrNull { v ->
+                    val netPenalty = if (v.isNetworkConnectionRequired) 100 else 0
+                    val qualityBonus = -v.quality // higher quality is better
+                    netPenalty + qualityBonus
+                }
+            if (best != null) {
+                tts.voice = best
+            }
+        }
+    }
+
+    /**
+     * Synthesizes a single narration line into a cached WAV file for stutter-free MediaPlayer preview.
+     */
+    suspend fun getOrSynthesizePreviewWav(
+        context: Context,
+        text: String,
+        speechRate: Float
+    ): String? = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return@withContext null
+        val rate = speechRate.coerceIn(0.75f, 1.5f)
+        val cacheDir = File(context.cacheDir, "tts_preview").apply { mkdirs() }
+        val key = sha1("${"%.2f".format(Locale.US, rate)}|$clean")
+        val target = File(cacheDir, "tts_$key.wav")
+        if (target.exists() && target.length() > 44L) {
+            target.setLastModified(System.currentTimeMillis())
+            return@withContext target.absolutePath
+        }
+
+        previewCacheMutex.withLock {
+            if (target.exists() && target.length() > 44L) {
+                target.setLastModified(System.currentTimeMillis())
+                return@withLock target.absolutePath
+            }
+            val tts = withTimeoutOrNull(10_000L) { initTts(context) } ?: return@withLock null
+            val tmp = File(cacheDir, "tts_$key.tmp.wav")
+            try {
+                applyBestLanguageAndVoice(tts)
+                tts.setSpeechRate(rate)
+                tts.setPitch(1.0f)
+                val ok = withTimeoutOrNull(20_000L) { synthesizeToFile(tts, clean, tmp) } ?: false
+                if (ok && tmp.exists() && tmp.length() > 44L) {
+                    if (tmp.renameTo(target)) {
+                        prunePreviewCache(cacheDir)
+                        target.absolutePath
+                    } else {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                        prunePreviewCache(cacheDir)
+                        target.absolutePath
+                    }
+                } else {
+                    tmp.delete()
+                    null
+                }
+            } finally {
+                runCatching { tts.stop() }
+                runCatching { tts.shutdown() }
+            }
+        }
+    }
+
+    private fun prunePreviewCache(cacheDir: File) {
+        val files = cacheDir.listFiles { f -> f.isFile && f.extension == "wav" } ?: return
+        if (files.size <= MAX_CACHED_WAVS) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - MAX_CACHED_WAVS)
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun sha1(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(16)
+    }
 
     suspend fun synthesizeProjectAudio(
         context: Context,
@@ -40,11 +142,7 @@ object TtsAudioSynthesizer {
         val tts = withTimeoutOrNull(10_000L) { initTts(context) } ?: return@withContext null
         val tempDir = File(context.cacheDir, "tts_tmp").apply { mkdirs() }
         try {
-            val idLocale = Locale.forLanguageTag("id-ID")
-            val langResult = tts.setLanguage(idLocale)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts.setLanguage(Locale.getDefault())
-            }
+            applyBestLanguageAndVoice(tts)
             tts.setSpeechRate(project.speechRate.coerceIn(0.75f, 1.5f))
             tts.setPitch(1.0f)
 
@@ -66,14 +164,24 @@ object TtsAudioSynthesizer {
                     val decoded = decodeWavToMonoPcm(wavFile, TARGET_SAMPLE_RATE)
                     if (decoded != null && decoded.isNotEmpty()) {
                         synthesizedAny = true
+                        val trimmed = trimSilence(decoded, TARGET_SAMPLE_RATE)
                         val startSample = ((startMs / 1000.0) * TARGET_SAMPLE_RATE).roundToInt()
                         val endSample = ((endMs / 1000.0) * TARGET_SAMPLE_RATE).roundToInt()
                             .coerceAtMost(totalSamples)
                         val maxCopy = (endSample - startSample).coerceAtLeast(0)
-                        val count = minOf(decoded.size, maxCopy)
+                        val count = minOf(trimmed.size, maxCopy)
+                        val fadeInSamples = minOf(count / 4, (TARGET_SAMPLE_RATE * 0.015).roundToInt())
+                        val fadeOutSamples = minOf(count / 3, (TARGET_SAMPLE_RATE * 0.045).roundToInt())
                         for (i in 0 until count) {
+                            val gain = when {
+                                fadeInSamples > 0 && i < fadeInSamples -> i.toFloat() / fadeInSamples
+                                fadeOutSamples > 0 && i >= count - fadeOutSamples ->
+                                    (count - 1 - i).toFloat() / fadeOutSamples
+                                else -> 1f
+                            }
                             val idx = startSample + i
-                            val sum = mixed[idx].toInt() + decoded[i].toInt()
+                            val sample = (trimmed[i] * gain).roundToInt()
+                            val sum = mixed[idx].toInt() + sample
                             mixed[idx] = sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                         }
                     }
@@ -87,6 +195,19 @@ object TtsAudioSynthesizer {
             runCatching { tts.shutdown() }
             tempDir.listFiles()?.forEach { it.delete() }
         }
+    }
+
+    private fun trimSilence(pcm: ShortArray, sampleRate: Int): ShortArray {
+        val threshold = 220 // ~ -43 dBFS
+        var first = 0
+        while (first < pcm.size && abs(pcm[first].toInt()) < threshold) first++
+        if (first >= pcm.size) return pcm
+        var last = pcm.lastIndex
+        while (last > first && abs(pcm[last].toInt()) < threshold) last--
+        val pad = (sampleRate * 0.04).roundToInt()
+        val start = (first - pad).coerceAtLeast(0)
+        val end = (last + pad).coerceAtMost(pcm.lastIndex)
+        return pcm.copyOfRange(start, end + 1)
     }
 
     private suspend fun initTts(context: Context): TextToSpeech? = suspendCancellableCoroutine { cont ->
@@ -163,11 +284,12 @@ object TtsAudioSynthesizer {
             val chunkId = String(bytes, offset, 4)
             val chunkSize = buf.getInt(offset + 4)
             val chunkDataStart = offset + 8
-            if (chunkSize < 0 || chunkDataStart + chunkSize > bytes.size) break
+            val remaining = bytes.size - chunkDataStart
+            if (remaining <= 0) break
 
             when (chunkId) {
                 "fmt " -> {
-                    if (chunkSize >= 16) {
+                    if (chunkSize >= 16 && chunkSize <= remaining) {
                         audioFormat = buf.getShort(chunkDataStart).toInt() and 0xFFFF
                         channels = buf.getShort(chunkDataStart + 2).toInt().coerceAtLeast(1)
                         sampleRate = buf.getInt(chunkDataStart + 4).coerceAtLeast(8000)
@@ -177,9 +299,11 @@ object TtsAudioSynthesizer {
 
                 "data" -> {
                     dataStart = chunkDataStart
-                    dataSize = chunkSize
+                    dataSize = if (chunkSize <= 0 || chunkSize > remaining) remaining else chunkSize
+                    break
                 }
             }
+            if (chunkSize < 0 || chunkSize > remaining) break
             offset = chunkDataStart + chunkSize + (chunkSize and 1)
         }
 

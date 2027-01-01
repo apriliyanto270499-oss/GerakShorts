@@ -124,7 +124,7 @@ fun EditorScreen(
     onPickBgmUri: (android.net.Uri) -> Unit,
     onRemoveBgm: () -> Unit,
     onPreviewAudio: (String) -> Unit,
-    onPreviewNarration: (String, Float) -> Unit,
+    onPrepareTtsPreview: suspend (String, Float) -> String?,
     onStopSpeech: () -> Unit,
     onTestVoice: (String, Float) -> Unit
 ) {
@@ -193,30 +193,58 @@ fun EditorScreen(
         }
     }
 
-    // --- Synchronized Preview Audio (Scene MP3 + Looped BGM + TTS fallback) ---
+    // --- Synchronized Preview Audio (Scene MP3 OR cached TTS WAV + Looped BGM) ---
     var scenePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var loadedSceneAudioPath by remember { mutableStateOf<String?>(null) }
+    var cachedTtsPath by remember { mutableStateOf<String?>(null) }
+    var cachedTtsKey by remember { mutableStateOf<String?>(null) }
     var bgmPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var loadedBgmPath by remember { mutableStateOf<String?>(null) }
 
     val activeAudioPath = activeScene?.audioPath
     val activeNarration = activeScene?.narration.orEmpty()
+    val wantsTtsForScene = project.includeVoiceover &&
+        activeAudioPath.isNullOrBlank() &&
+        activeNarration.isNotBlank()
+    val desiredTtsKey = if (wantsTtsForScene) {
+        "${"%.2f".format(project.speechRate)}|${activeNarration.trim()}"
+    } else null
+
+    // Pre-synthesize scene TTS into a cached WAV so playback uses MediaPlayer without stuttering
+    LaunchedEffect(desiredTtsKey, isMuted) {
+        if (desiredTtsKey == null) {
+            cachedTtsPath = null
+            cachedTtsKey = null
+            return@LaunchedEffect
+        }
+        if (cachedTtsKey == desiredTtsKey && !cachedTtsPath.isNullOrBlank()) return@LaunchedEffect
+        if (isMuted) return@LaunchedEffect
+        cachedTtsPath = null
+        cachedTtsKey = desiredTtsKey
+        val wavPath = onPrepareTtsPreview(activeNarration, project.speechRate)
+        if (isActive && cachedTtsKey == desiredTtsKey) {
+            cachedTtsPath = wavPath
+        }
+    }
+
+    // Active playback file: custom MP3/Speechma takes priority, otherwise cached TTS WAV
+    val resolvedSceneAudioPath = activeAudioPath?.takeIf { it.isNotBlank() } ?: cachedTtsPath
 
     // Load/switch active scene audio off the main thread
-    LaunchedEffect(activeAudioPath) {
-        if (loadedSceneAudioPath == activeAudioPath) return@LaunchedEffect
+    LaunchedEffect(resolvedSceneAudioPath) {
+        if (loadedSceneAudioPath == resolvedSceneAudioPath) return@LaunchedEffect
         runCatching {
             scenePlayer?.stop()
             scenePlayer?.release()
         }
         scenePlayer = null
-        loadedSceneAudioPath = activeAudioPath
+        loadedSceneAudioPath = resolvedSceneAudioPath
 
-        if (!activeAudioPath.isNullOrBlank()) {
+        if (!resolvedSceneAudioPath.isNullOrBlank()) {
             val mp = withContext(Dispatchers.IO) {
                 runCatching {
                     MediaPlayer().apply {
-                        setDataSource(activeAudioPath)
+                        setDataSource(resolvedSceneAudioPath)
                         prepare()
                     }
                 }.getOrNull()
@@ -239,16 +267,16 @@ fun EditorScreen(
         }
     }
 
-    // Restart audio cleanly on timeline loop or consecutive scenes sharing the same audioPath
-    LaunchedEffect(activeSceneIndex, loopEpoch, activeAudioPath, scenePlayer) {
+    // Restart audio cleanly ONLY on timeline loop or consecutive scenes sharing the same audio path
+    LaunchedEffect(activeSceneIndex, loopEpoch) {
         val mp = scenePlayer ?: return@LaunchedEffect
-        if (loadedSceneAudioPath != activeAudioPath) return@LaunchedEffect
+        if (loadedSceneAudioPath != resolvedSceneAudioPath) return@LaunchedEffect
         if (!effectivePlaying || isMuted) return@LaunchedEffect
         runCatching {
             val targetPos = activeSceneLocalMs.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))
-            if (abs(mp.currentPosition - targetPos) > 250 || (!mp.isPlaying && targetPos < mp.duration - 80)) {
-                mp.seekTo(targetPos)
-                if (targetPos < mp.duration - 80) mp.start()
+            mp.seekTo(targetPos)
+            if (targetPos < mp.duration - 80 && !mp.isPlaying) {
+                mp.start()
             }
         }
     }
@@ -324,16 +352,9 @@ fun EditorScreen(
         }
     }
 
-    // Fallback TTS preview when a scene has no custom MP3 audio
-    LaunchedEffect(effectivePlaying, isMuted, project.includeVoiceover, activeSceneIndex, loopEpoch, activeAudioPath, activeNarration, project.speechRate) {
-        val shouldSpeak = effectivePlaying &&
-            !isMuted &&
-            project.includeVoiceover &&
-            activeAudioPath.isNullOrBlank() &&
-            activeNarration.isNotBlank()
-        if (shouldSpeak) {
-            onPreviewNarration(activeNarration, project.speechRate)
-        } else {
+    // Stop any one-off TTS test utterance when leaving/pausing timeline playback
+    LaunchedEffect(effectivePlaying, isMuted) {
+        if (effectivePlaying || isMuted) {
             onStopSpeech()
         }
     }
@@ -363,7 +384,8 @@ fun EditorScreen(
         // TTS has no seek support; scene-change is handled by LaunchedEffect.
         // Avoid restarting TTS on every slider tick.
         scenePlayer?.let { mp ->
-            if (targetBound?.first?.audioPath == loadedSceneAudioPath) {
+            val targetPath = targetBound?.first?.audioPath?.takeIf { it.isNotBlank() } ?: cachedTtsPath
+            if (targetPath != null && targetPath == loadedSceneAudioPath) {
                 runCatching { mp.seekTo(local.toInt().coerceIn(0, (mp.duration - 50).coerceAtLeast(0))) }
             }
         }

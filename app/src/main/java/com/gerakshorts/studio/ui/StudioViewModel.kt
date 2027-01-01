@@ -20,6 +20,7 @@ import com.gerakshorts.studio.engine.AudioImportHelper
 import com.gerakshorts.studio.engine.ExportProgress
 import com.gerakshorts.studio.engine.ExportResult
 import com.gerakshorts.studio.engine.ImportedAudio
+import com.gerakshorts.studio.engine.TtsAudioSynthesizer
 import com.gerakshorts.studio.engine.VideoExporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,14 +108,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun initPreviewTts() {
         previewTts = TextToSpeech(getApplication()) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val idLocale = Locale.forLanguageTag("id-ID")
-                val res = previewTts?.setLanguage(idLocale)
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    previewTts?.setLanguage(Locale.getDefault())
-                }
+                previewTts?.let { TtsAudioSynthesizer.applyBestLanguageAndVoice(it) }
                 ttsReady = true
             }
         }
+    }
+
+    /** Synthesizes (or retrieves cached) WAV file for smooth MediaPlayer TTS preview. */
+    suspend fun prepareTtsPreviewAudio(text: String, rate: Float): String? {
+        return TtsAudioSynthesizer.getOrSynthesizePreviewWav(getApplication(), text, rate)
     }
 
     fun speakPreview(text: String, rate: Float) {

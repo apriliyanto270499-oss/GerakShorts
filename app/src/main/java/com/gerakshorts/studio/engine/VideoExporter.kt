@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.coroutineContext
+import kotlin.math.roundToLong
 
 data class ExportProgress(
     val fraction: Float,
@@ -425,7 +426,9 @@ object VideoExporter {
             var sampleOffset = 0
             var inputDone = false
             var outputDone = false
+            var lastWrittenPtsUs = -1L
             val totalSamples = pcm.size
+            val aacFrameSamples = 1024
 
             while (!outputDone) {
                 if (isCancelled()) error("Ekspor dibatalkan.")
@@ -436,7 +439,7 @@ object VideoExporter {
                         if (inBuf != null) {
                             inBuf.clear()
                             if (sampleOffset >= totalSamples) {
-                                val ptsUs = (sampleOffset.toLong() * 1_000_000L) / sampleRate
+                                val ptsUs = ((sampleOffset.toDouble() * 1_000_000.0) / sampleRate).roundToLong()
                                 encoder.queueInputBuffer(
                                     inputIdx,
                                     0,
@@ -446,13 +449,15 @@ object VideoExporter {
                                 )
                                 inputDone = true
                             } else {
+                                // Feed exact 1024-sample AAC frames to prevent stutter on hardware encoders
                                 val maxSamples = inBuf.remaining() / 2
-                                val count = minOf(maxSamples, totalSamples - sampleOffset)
+                                val frameSize = minOf(aacFrameSamples, maxSamples)
+                                val count = minOf(frameSize, totalSamples - sampleOffset)
                                 inBuf.order(ByteOrder.LITTLE_ENDIAN)
                                 for (i in 0 until count) {
                                     inBuf.putShort(pcm[sampleOffset + i])
                                 }
-                                val ptsUs = (sampleOffset.toLong() * 1_000_000L) / sampleRate
+                                val ptsUs = ((sampleOffset.toDouble() * 1_000_000.0) / sampleRate).roundToLong()
                                 encoder.queueInputBuffer(inputIdx, 0, count * 2, ptsUs, 0)
                                 sampleOffset += count
                             }
@@ -476,6 +481,10 @@ object VideoExporter {
                         ) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            if (bufferInfo.presentationTimeUs <= lastWrittenPtsUs) {
+                                bufferInfo.presentationTimeUs = lastWrittenPtsUs + 1L
+                            }
+                            lastWrittenPtsUs = bufferInfo.presentationTimeUs
                             muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
                         }
                         encoder.releaseOutputBuffer(outIdx, false)

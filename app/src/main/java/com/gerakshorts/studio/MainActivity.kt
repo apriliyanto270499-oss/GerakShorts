@@ -188,7 +188,7 @@ private fun GerakShortsApp(vm: StudioViewModel = viewModel()) {
                             onPickBgmUri = { uri -> vm.importBgmFromUri(uri) },
                             onRemoveBgm = { vm.removeBgm() },
                             onPreviewAudio = { path -> vm.playAudioPreview(path) },
-                            onPreviewNarration = { text, rate -> vm.speakNarrationPreview(text, rate) },
+                            onPrepareTtsPreview = { text, rate -> vm.prepareTtsPreviewAudio(text, rate) },
                             onStopSpeech = { vm.stopTtsPreview() },
                             onTestVoice = { text, rate -> vm.speakPreview(text, rate) }
                         )
