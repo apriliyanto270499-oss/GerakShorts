@@ -56,10 +56,32 @@ enum class SubtitleStyle(val label: String) {
 }
 
 @Serializable
+enum class SubtitleFont(val label: String, val family: String) {
+    SYSTEM_BOLD("Tegas (Default)", "sans-serif"),
+    SANS_MODERN("Modern", "sans-serif-light"),
+    SERIF_CLASSIC("Klasik", "serif"),
+    MONO_CODE("Mono", "monospace")
+}
+
+@Serializable
 enum class SubtitlePosition(val label: String, val yFraction: Float) {
     UPPER("Atas", 0.30f),
     CENTER("Tengah", 0.56f),
     LOWER("Bawah Aman", 0.72f)
+}
+
+@Serializable
+enum class PreviewQuality(val label: String, val renderScale: Float, val bitmapMaxEdge: Int) {
+    LOW("Hemat (Cepat)", 0.6f, 480),
+    BALANCED("Seimbang", 0.85f, 720),
+    HIGH("Tajam", 1f, 1080)
+}
+
+@Serializable
+enum class ExportFps(val label: String, val value: Int) {
+    FPS_24("24 fps (Sinematik)", 24),
+    FPS_30("30 fps (Standar)", 30),
+    FPS_60("60 fps (Mulus)", 60)
 }
 
 @Serializable
@@ -94,6 +116,9 @@ data class SceneItem(
     val imagePath: String? = null,
     val audioPath: String? = null,
     val audioDurationMs: Long = 0L,
+    /** Trim window inside the imported audio file; 0 means start/end of file respectively. */
+    val audioTrimStartMs: Long = 0L,
+    val audioTrimEndMs: Long = 0L,
     val visualPrompt: String = "",
     val motionTemplate: MotionTemplate = MotionTemplate.GRADIENT_PARTICLES,
     val cameraMotion: CameraMotion = CameraMotion.ZOOM_IN,
@@ -108,14 +133,22 @@ data class VideoProject(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "Proyek Shorts Baru",
     val subtitleStyle: SubtitleStyle = SubtitleStyle.KARAOKE_YELLOW,
+    val subtitleFont: SubtitleFont = SubtitleFont.SYSTEM_BOLD,
     val subtitlePosition: SubtitlePosition = SubtitlePosition.LOWER,
     val subtitleScale: Float = 1.0f,
+    val subtitleTypewriter: Boolean = false,
     val showWatermark: Boolean = false,
     val watermarkText: String = "@gerakshorts",
     val includeVoiceover: Boolean = true,
     val speechRate: Float = 1.05f,
     val bgmPath: String? = null,
     val bgmVolume: Float = 0.22f,
+    val bgmFadeInMs: Long = 600L,
+    val bgmFadeOutMs: Long = 800L,
+    val exportFps: ExportFps = ExportFps.FPS_30,
+    val exportBitrateScale: Float = 1.0f,
+    /** Project time (ms) used as the cover/thumbnail frame when exporting a cover image. */
+    val coverTimeMs: Long = 0L,
     val scenes: List<SceneItem> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
@@ -140,7 +173,10 @@ data class AppSettings(
     val groqApiKey: String = "",
     val groqModel: String = AiProvider.GROQ.defaultModel,
     val defaultSpeechRate: Float = 1.05f,
-    val defaultHighRes: Boolean = false
+    val defaultHighRes: Boolean = false,
+    val previewQuality: PreviewQuality = PreviewQuality.BALANCED,
+    val defaultExportFps: ExportFps = ExportFps.FPS_30,
+    val defaultBitrateScale: Float = 1.0f
 ) {
     /** Picks the configured provider if it has a key; otherwise falls back to whichever provider has a key. */
     fun effectiveProvider(): AiProvider = when (aiProvider) {
@@ -157,4 +193,76 @@ data class AppSettings(
 enum class ExportResolution(val label: String, val width: Int, val height: Int, val bitrate: Int) {
     HD_720("720×1280 (HD • Cepat)", 720, 1280, 4_500_000),
     FHD_1080("1080×1920 (Full HD • Tajam)", 1080, 1920, 8_000_000)
+}
+
+/** User-saved look & feel preset that can be applied to any project. */
+@Serializable
+data class UserPreset(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "Preset Baru",
+    val createdAt: Long = System.currentTimeMillis(),
+    val subtitleStyle: SubtitleStyle = SubtitleStyle.KARAOKE_YELLOW,
+    val subtitleFont: SubtitleFont = SubtitleFont.SYSTEM_BOLD,
+    val subtitlePosition: SubtitlePosition = SubtitlePosition.LOWER,
+    val subtitleScale: Float = 1.0f,
+    val subtitleTypewriter: Boolean = false,
+    val showWatermark: Boolean = false,
+    val watermarkText: String = "@gerakshorts",
+    val palette: AccentPalette = AccentPalette.CYAN_VIOLET,
+    val transition: TransitionType = TransitionType.FADE,
+    val motionTemplate: MotionTemplate = MotionTemplate.GRADIENT_PARTICLES,
+    val cameraMotion: CameraMotion = CameraMotion.ZOOM_IN,
+    val colorFilter: ColorFilter = ColorFilter.CINEMATIC,
+    val bgmFadeInMs: Long = 600L,
+    val bgmFadeOutMs: Long = 800L,
+    val exportFps: ExportFps = ExportFps.FPS_30,
+    val exportBitrateScale: Float = 1.0f
+) {
+    fun applyTo(project: VideoProject): VideoProject = project.copy(
+        subtitleStyle = subtitleStyle,
+        subtitleFont = subtitleFont,
+        subtitlePosition = subtitlePosition,
+        subtitleScale = subtitleScale,
+        subtitleTypewriter = subtitleTypewriter,
+        showWatermark = showWatermark,
+        watermarkText = watermarkText,
+        bgmFadeInMs = bgmFadeInMs,
+        bgmFadeOutMs = bgmFadeOutMs,
+        exportFps = exportFps,
+        exportBitrateScale = exportBitrateScale,
+        scenes = project.scenes.map { sc ->
+            sc.copy(
+                palette = palette,
+                transition = transition,
+                motionTemplate = motionTemplate,
+                cameraMotion = cameraMotion,
+                colorFilter = colorFilter
+            )
+        }
+    )
+
+    companion object {
+        fun fromProject(project: VideoProject, name: String): UserPreset {
+            val first = project.scenes.firstOrNull()
+            return UserPreset(
+                name = name.trim().take(32).ifBlank { "Preset ${System.currentTimeMillis()}" },
+                subtitleStyle = project.subtitleStyle,
+                subtitleFont = project.subtitleFont,
+                subtitlePosition = project.subtitlePosition,
+                subtitleScale = project.subtitleScale,
+                subtitleTypewriter = project.subtitleTypewriter,
+                showWatermark = project.showWatermark,
+                watermarkText = project.watermarkText,
+                palette = first?.palette ?: AccentPalette.CYAN_VIOLET,
+                transition = first?.transition ?: TransitionType.FADE,
+                motionTemplate = first?.motionTemplate ?: MotionTemplate.GRADIENT_PARTICLES,
+                cameraMotion = first?.cameraMotion ?: CameraMotion.ZOOM_IN,
+                colorFilter = first?.colorFilter ?: ColorFilter.CINEMATIC,
+                bgmFadeInMs = project.bgmFadeInMs,
+                bgmFadeOutMs = project.bgmFadeOutMs,
+                exportFps = project.exportFps,
+                exportBitrateScale = project.exportBitrateScale
+            )
+        }
+    }
 }
