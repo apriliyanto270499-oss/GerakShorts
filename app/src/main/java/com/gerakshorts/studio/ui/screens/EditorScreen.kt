@@ -457,10 +457,10 @@ fun EditorScreen(
                 },
                 actions = {
                     IconButton(onClick = onUndo, enabled = canUndo) {
-                        Icon(Icons.Rounded.Undo, contentDescription = "Urungkan (Undo)")
+                        Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Urungkan (Undo)")
                     }
                     IconButton(onClick = onRedo, enabled = canRedo) {
-                        Icon(Icons.Rounded.Redo, contentDescription = "Ulangi (Redo)")
+                        Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Ulangi (Redo)")
                     }
                     Button(
                         onClick = onOpenExport,

@@ -131,7 +131,11 @@ fun ExportDialog(
                             value = project.coverTimeMs.toFloat(),
                             onValueChange = { ms ->
                                 onUpdateProject(false) {
-                                    it.copy(coverTimeMs = ms.coerceIn(0f, it.totalDurationMs.toFloat()))
+                                    it.copy(
+                                        coverTimeMs = ms
+                                            .coerceIn(0f, it.totalDurationMs.toFloat())
+                                            .toLong()
+                                    )
                                 }
                             },
                             valueRange = 0f..project.totalDurationMs.coerceAtLeast(1000L).toFloat()
