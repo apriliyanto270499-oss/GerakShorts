@@ -55,10 +55,8 @@ fun AiGeneratorDialog(
     var selectedStyle by remember { mutableStateOf(CONTENT_STYLES.first()) }
     var sceneCount by remember { mutableFloatStateOf(4f) }
 
-    val hasKey = when (settings.aiProvider) {
-        AiProvider.GEMINI -> settings.geminiApiKey.isNotBlank()
-        AiProvider.GROQ -> settings.groqApiKey.isNotBlank()
-    }
+    val activeProvider = settings.effectiveProvider()
+    val hasKey = settings.hasKeyFor(activeProvider)
 
     AlertDialog(
         onDismissRequest = { if (!isLoading) onDismiss() },
@@ -70,7 +68,7 @@ fun AiGeneratorDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    "Penyedia aktif: ${settings.aiProvider.label}",
+                    "Penyedia aktif: ${activeProvider.label}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (!hasKey) {

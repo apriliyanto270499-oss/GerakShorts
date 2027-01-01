@@ -102,11 +102,17 @@ class ProjectRepository(context: Context) {
         val groqModel = (prefs.getString("groq_model", AiProvider.GROQ.defaultModel) ?: AiProvider.GROQ.defaultModel)
             .trim()
             .ifEmpty { AiProvider.GROQ.defaultModel }
+        val geminiKey = prefs.getString("gemini_key", "") ?: ""
+        val groqKey = prefs.getString("groq_key", "") ?: ""
+        val effectiveProvider = when (provider) {
+            AiProvider.GEMINI -> if (geminiKey.isBlank() && groqKey.isNotBlank()) AiProvider.GROQ else AiProvider.GEMINI
+            AiProvider.GROQ -> if (groqKey.isBlank() && geminiKey.isNotBlank()) AiProvider.GEMINI else AiProvider.GROQ
+        }
         return AppSettings(
-            aiProvider = provider,
-            geminiApiKey = prefs.getString("gemini_key", "") ?: "",
+            aiProvider = effectiveProvider,
+            geminiApiKey = geminiKey,
             geminiModel = geminiModel,
-            groqApiKey = prefs.getString("groq_key", "") ?: "",
+            groqApiKey = groqKey,
             groqModel = groqModel,
             defaultSpeechRate = prefs.getFloat("default_speech_rate", 1.05f),
             defaultHighRes = prefs.getBoolean("default_high_res", false)

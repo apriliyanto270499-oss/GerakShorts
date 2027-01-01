@@ -61,7 +61,8 @@ object AiScriptGenerator {
             require(cleanTopic.isNotEmpty()) { "Topik tidak boleh kosong." }
 
             val prompt = buildPrompt(cleanTopic, contentStyle, sceneCount.coerceIn(3, 8))
-            val rawText = when (settings.aiProvider) {
+            val activeProvider = settings.effectiveProvider()
+            val rawText = when (activeProvider) {
                 AiProvider.GEMINI -> {
                     require(settings.geminiApiKey.isNotBlank()) {
                         "API Key Gemini belum diisi. Buka Pengaturan terlebih dahulu."
@@ -196,28 +197,44 @@ object AiScriptGenerator {
                     }
                 }
 
-                AiProvider.GROQ -> {
-                    val response = getJson(
-                        "https://api.groq.com/openai/v1/models",
-                        mapOf("Authorization" to "Bearer $cleanKey")
-                    )
-                    val root = json.parseToJsonElement(response).jsonObject
-                    val data = root["data"] as? JsonArray
-                        ?: error("Daftar model Groq tidak ditemukan.")
-                    val ids = data.mapNotNull { elem ->
-                        val obj = elem as? JsonObject ?: return@mapNotNull null
-                        val active = obj["active"]?.jsonPrimitive?.booleanOrNull ?: true
-                        if (!active) return@mapNotNull null
-                        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
-                        val lower = id.lowercase()
-                        if (lower.contains("whisper") || lower.contains("tts") ||
-                            lower.contains("guard") || lower.contains("playai")
-                        ) return@mapNotNull null
-                        id
-                    }.distinct().sorted()
-                    if (ids.isEmpty()) error("API Key valid, tetapi tidak ada model teks aktif di Groq.")
-                    ids
-                }
+                AiProvider.GROQ -> fetchGroqModelsSync(cleanKey)
+            }
+        }
+    }
+
+    private fun fetchGroqModelsSync(cleanKey: String): List<String> {
+        val response = getJson(
+            "https://api.groq.com/openai/v1/models",
+            mapOf("Authorization" to "Bearer $cleanKey")
+        )
+        val root = json.parseToJsonElement(response).jsonObject
+        val data = root["data"] as? JsonArray
+            ?: error("Daftar model Groq tidak ditemukan.")
+        val ids = data.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val active = obj["active"]?.jsonPrimitive?.booleanOrNull ?: true
+            if (!active) return@mapNotNull null
+            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
+            val lower = id.lowercase()
+            if (lower.contains("whisper") || lower.contains("tts") ||
+                lower.contains("guard") || lower.contains("playai") ||
+                lower.contains("orpheus") || lower.contains("prompt-guard") ||
+                lower.contains("safeguard") || lower.contains("embed")
+            ) return@mapNotNull null
+            id
+        }.distinct()
+        if (ids.isEmpty()) error("API Key valid, tetapi tidak ada model teks aktif di Groq.")
+        return ids.sortedByDescending { id ->
+            val lower = id.lowercase()
+            when {
+                lower.contains("gpt-oss-120b") -> 100
+                lower.contains("llama-3.3-70b") -> 95
+                lower.contains("gpt-oss-20b") -> 90
+                lower.contains("llama-4") -> 85
+                lower.contains("qwen") -> 80
+                lower.contains("llama-3") -> 75
+                lower.contains("gemma") -> 70
+                else -> 50
             }
         }
     }
@@ -299,36 +316,79 @@ object AiScriptGenerator {
     }
 
     private fun callGroq(apiKey: String, model: String, prompt: String): String {
-        val safeModel = model.ifBlank { AiProvider.GROQ.defaultModel }
         val endpoint = "https://api.groq.com/openai/v1/chat/completions"
-        val body = buildJsonObject {
-            put("model", safeModel)
-            put("temperature", 0.7)
-            put("response_format", buildJsonObject { put("type", "json_object") })
-            put("messages", buildJsonArray {
-                add(buildJsonObject {
-                    put("role", "system")
-                    put("content", "Balas hanya JSON valid tanpa teks tambahan.")
-                })
-                add(buildJsonObject {
-                    put("role", "user")
-                    put("content", prompt)
-                })
-            })
-        }
+        val tried = mutableSetOf<String>()
+        var currentModel = model.trim().ifBlank { AiProvider.GROQ.defaultModel }
+        var useJsonObjectFormat = true
+        var lastError: Throwable? = null
 
-        val response = postJson(
-            endpoint,
-            body.toString(),
-            mapOf("Authorization" to "Bearer $apiKey")
-        )
-        val root = json.parseToJsonElement(response).jsonObject
-        val content = root["choices"]
-            ?.jsonArray?.firstOrNull()
-            ?.jsonObject?.get("message")
-            ?.jsonObject?.get("content")
-            ?.jsonPrimitive?.contentOrNull
-        return content ?: error("Respons Groq kosong.")
+        repeat(3) { attempt ->
+            tried.add(currentModel)
+            val body = buildJsonObject {
+                put("model", currentModel)
+                put("temperature", 0.7)
+                if (useJsonObjectFormat) {
+                    put("response_format", buildJsonObject { put("type", "json_object") })
+                }
+                put("messages", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "system")
+                        put("content", "Balas hanya JSON valid tanpa teks tambahan.")
+                    })
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("content", prompt)
+                    })
+                })
+            }
+
+            try {
+                val response = postJson(
+                    endpoint,
+                    body.toString(),
+                    mapOf("Authorization" to "Bearer $apiKey")
+                )
+                val root = json.parseToJsonElement(response).jsonObject
+                val content = root["choices"]
+                    ?.jsonArray?.firstOrNull()
+                    ?.jsonObject?.get("message")
+                    ?.jsonObject?.get("content")
+                    ?.jsonPrimitive?.contentOrNull
+                return content ?: error("Respons Groq kosong.")
+            } catch (e: Throwable) {
+                lastError = e
+                val msg = e.message.orEmpty()
+                val jsonFormatRejected = useJsonObjectFormat && (
+                    msg.contains("response_format", ignoreCase = true) ||
+                        msg.contains("json_object", ignoreCase = true) ||
+                        msg.contains("json mode", ignoreCase = true) ||
+                        msg.contains("failed to generate json", ignoreCase = true)
+                    )
+                if (jsonFormatRejected && attempt < 2) {
+                    useJsonObjectFormat = false
+                    return@repeat
+                }
+
+                val modelUnavailable = msg.contains("decommissioned", ignoreCase = true) ||
+                    msg.contains("does not exist", ignoreCase = true) ||
+                    msg.contains("not found", ignoreCase = true) ||
+                    msg.contains("model_not_found", ignoreCase = true) ||
+                    msg.contains("no longer supported", ignoreCase = true) ||
+                    msg.contains("access", ignoreCase = true) && msg.contains("model", ignoreCase = true)
+                if (modelUnavailable && attempt < 2) {
+                    val liveFallback = runCatching { fetchGroqModelsSync(apiKey) }
+                        .getOrNull()
+                        ?.firstOrNull { it !in tried }
+                    if (liveFallback != null) {
+                        currentModel = liveFallback
+                        useJsonObjectFormat = true
+                        return@repeat
+                    }
+                }
+                throw e
+            }
+        }
+        throw (lastError ?: IllegalStateException("Gagal menghubungi Groq."))
     }
 
     private fun getJson(urlStr: String, headers: Map<String, String>): String {

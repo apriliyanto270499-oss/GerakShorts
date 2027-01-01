@@ -141,7 +141,18 @@ data class AppSettings(
     val groqModel: String = AiProvider.GROQ.defaultModel,
     val defaultSpeechRate: Float = 1.05f,
     val defaultHighRes: Boolean = false
-)
+) {
+    /** Picks the configured provider if it has a key; otherwise falls back to whichever provider has a key. */
+    fun effectiveProvider(): AiProvider = when (aiProvider) {
+        AiProvider.GEMINI -> if (geminiApiKey.isBlank() && groqApiKey.isNotBlank()) AiProvider.GROQ else AiProvider.GEMINI
+        AiProvider.GROQ -> if (groqApiKey.isBlank() && geminiApiKey.isNotBlank()) AiProvider.GEMINI else AiProvider.GROQ
+    }
+
+    fun hasKeyFor(provider: AiProvider = effectiveProvider()): Boolean = when (provider) {
+        AiProvider.GEMINI -> geminiApiKey.isNotBlank()
+        AiProvider.GROQ -> groqApiKey.isNotBlank()
+    }
+}
 
 enum class ExportResolution(val label: String, val width: Int, val height: Int, val bitrate: Int) {
     HD_720("720×1280 (HD • Cepat)", 720, 1280, 4_500_000),

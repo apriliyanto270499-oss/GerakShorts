@@ -129,12 +129,15 @@ fun SettingsScreen(
             )
 
             Text("Penyedia AI Aktif", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 AiProvider.entries.forEach { provider ->
                     FilterChip(
                         selected = draft.aiProvider == provider,
                         onClick = { draft = draft.copy(aiProvider = provider) },
-                        label = { Text(provider.label) }
+                        label = { Text(provider.label, maxLines = 1) }
                     )
                 }
             }
@@ -145,7 +148,10 @@ fun SettingsScreen(
                 hasKey = draft.geminiApiKey.isNotBlank(),
                 keyValue = draft.geminiApiKey,
                 onKeyChange = {
-                    draft = draft.copy(geminiApiKey = it)
+                    val nextProvider = if (it.isNotBlank() && draft.groqApiKey.isBlank()) {
+                        AiProvider.GEMINI
+                    } else draft.aiProvider
+                    draft = draft.copy(geminiApiKey = it, aiProvider = nextProvider)
                     geminiTestStatus = null
                 },
                 keyLabel = "Gemini API Key",
@@ -154,7 +160,8 @@ fun SettingsScreen(
                 onToggleVisible = { showGeminiKey = !showGeminiKey },
                 onPaste = {
                     clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        draft = draft.copy(geminiApiKey = it)
+                        val nextProvider = if (draft.groqApiKey.isBlank()) AiProvider.GEMINI else draft.aiProvider
+                        draft = draft.copy(geminiApiKey = it, aiProvider = nextProvider)
                         geminiTestStatus = null
                     }
                 },
@@ -200,7 +207,10 @@ fun SettingsScreen(
                 hasKey = draft.groqApiKey.isNotBlank(),
                 keyValue = draft.groqApiKey,
                 onKeyChange = {
-                    draft = draft.copy(groqApiKey = it)
+                    val nextProvider = if (it.isNotBlank() && draft.geminiApiKey.isBlank()) {
+                        AiProvider.GROQ
+                    } else draft.aiProvider
+                    draft = draft.copy(groqApiKey = it, aiProvider = nextProvider)
                     groqTestStatus = null
                 },
                 keyLabel = "Groq API Key",
@@ -209,7 +219,8 @@ fun SettingsScreen(
                 onToggleVisible = { showGroqKey = !showGroqKey },
                 onPaste = {
                     clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        draft = draft.copy(groqApiKey = it)
+                        val nextProvider = if (draft.geminiApiKey.isBlank()) AiProvider.GROQ else draft.aiProvider
+                        draft = draft.copy(groqApiKey = it, aiProvider = nextProvider)
                         groqTestStatus = null
                     }
                 },
@@ -282,14 +293,13 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    onSave(
-                        draft.copy(
-                            geminiApiKey = draft.geminiApiKey.trim(),
-                            groqApiKey = draft.groqApiKey.trim(),
-                            geminiModel = draft.geminiModel.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel },
-                            groqModel = draft.groqModel.trim().ifBlank { AiProvider.GROQ.defaultModel }
-                        )
+                    val cleaned = draft.copy(
+                        geminiApiKey = draft.geminiApiKey.trim(),
+                        groqApiKey = draft.groqApiKey.trim(),
+                        geminiModel = draft.geminiModel.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel },
+                        groqModel = draft.groqModel.trim().ifBlank { AiProvider.GROQ.defaultModel }
                     )
+                    onSave(cleaned.copy(aiProvider = cleaned.effectiveProvider()))
                     onBack()
                 },
                 shape = RoundedCornerShape(14.dp),
